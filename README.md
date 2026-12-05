@@ -146,6 +146,14 @@ scaf NumPy fallback 39 s.
   real out-of-memory error, runs on two devices, and `search --engine gpu` is
   byte-identical to `--engine cpu`.
 
+Platforms: everything above was run on Linux x86-64 (the Docker images). The scaffold
+extraction no longer goes through RDKit's `MurckoDecompose`, which a reviewer found failing
+with "bad any cast" in the macOS arm64 wheel of the pinned RDKit; the replacement gives
+identical scaffolds on Linux (tested on several thousand real molecules) but has not been
+run on macOS by the author. On any platform, `scaf doctor` and every command that reads
+molecules run a chemistry self-check first and stop with `CHEMISTRY_BROKEN` rather than
+produce an empty result.
+
 Not done here, because it needs data this repository does not have: runs on real vendor
 catalogs, and the chemical evaluation of the thresholds (precision/recall on known
 series). The thresholds 0.65 / 0.75 are the design's starting values.

@@ -15,8 +15,12 @@ when one is usable).
 - **stderr is progress** (JSON Lines). Never parse it for results. `scaf --quiet <command>`
   silences it. Global options go *before* the command name.
 - **Exit status**: `0` success, otherwise fixed per error code (table below).
-- **Nothing is interactive.** Existing output is never overwritten unless you pass `--force`,
-  and `--force` only ever deletes directories that scaf itself created.
+- **Nothing is interactive.** Existing output is never overwritten unless you pass `--force`.
+  `--force` deletes a directory only if it identifies itself as scaf's *and* contains nothing
+  scaf did not create; a stray file inside an output directory makes it refuse
+  (`OUTPUT_EXISTS`, with the names in `error.details.foreign_entries`).
+- **Inputs are snapshots.** Do not modify an input file while a command is reading it: the
+  command stops with `CHECKSUM_CHANGED` and publishes nothing.
 - **Interrupted `build` / `search` / `scan`** (Ctrl-C, `docker stop`, a full disk, a crash):
   rerun the identical command. It resumes from the finished tasks (`"resumed": true`).
   A directory is usable only once it has a `manifest.json`; `scaf inspect DIR` tells you.
@@ -81,8 +85,11 @@ All engines write byte-identical tables; the result names the engine used (`engi
 `engine_reason`, `gpu_devices`).
 
 GPU selection: `--gpu-devices auto` (default) takes `--gpu-count` (default 1) **idle**
-devices and never one another process is using; if none is idle the command fails with
-`GPU_UNAVAILABLE` (with `auto` engine it uses the CPU instead). `--gpu-devices 0,1` names
+devices; if none is idle the command fails with `GPU_UNAVAILABLE` (with `auto` engine it
+uses the CPU instead). A device is idle when no compute process runs on it, its memory use
+is at most 1 GiB and it is not computing. Inside a container NVML cannot see other
+containers' processes, so there only memory and utilization are judged; a foreign job that
+holds under about 400 MiB and is not computing at that moment is not detected. `--gpu-devices 0,1` names
 devices explicitly and is taken as given. Device numbers are positions among the devices
 visible to the process (`CUDA_VISIBLE_DEVICES`, or Docker's `--gpus '"device=6,7"'`).
 `scaf doctor` lists them with their current memory use.
@@ -141,7 +148,7 @@ and throughput (`rows_per_s`, `pairs_per_s`, `bytes_per_s`) where it applies.
 | `INPUT_INVALID` | 3 | missing column, empty/duplicate `seed_id`, empty or corrupt file, wrong directory type → fix input; `error.details` names it |
 | `CONFIG_INVALID` | 4 | unknown key, unquoted threshold, unknown edit rule |
 | `CONFIG_MISMATCH` | 5 | queries and index built with different chemistry/RDKit → rebuild one of them |
-| `CHECKSUM_CHANGED` | 6 | input changed during or since an interrupted run → restore it or `--force` |
+| `CHECKSUM_CHANGED` | 6 | an input file changed while it was read, or since an interrupted run → restore it and rerun (resumes), or `--force` |
 | `INDEX_CORRUPT` | 7 | directory unpublished or damaged → rerun the creating command; `scaf verify --deep` |
 | `NO_VALID_REFERENCES` | 8 | no seed produced a scaffold → check the `smiles` column |
 | `OUTPUT_EXISTS` | 9 | `--out` is occupied → new path, or `--force` |
@@ -150,6 +157,7 @@ and throughput (`rows_per_s`, `pairs_per_s`, `bytes_per_s`) where it applies.
 | `VERIFY_FAILED` | 12 | a consistency check failed; `error.details.checks` lists them |
 | `IO_ERROR` | 13 | disk full, permission denied, path is a file → fix the cause, rerun (it resumes) |
 | `SELFTEST_FAILED` | 14 | `scaf doctor`'s example gave a wrong result; `error.details.selftest.steps` |
+| `CHEMISTRY_BROKEN` | 15 | RDKit on this machine fails the built-in chemistry check (known molecule ≠ known scaffold); nothing was processed → use the Docker image or another RDKit build |
 | `INTERNAL` | 70 | bug; traceback on stderr |
 | `INTERRUPTED` | 130 | Ctrl-C or SIGTERM → rerun (it resumes) |
 

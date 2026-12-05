@@ -291,12 +291,14 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
         chunk_rows = io_tables.resolve_chunk_rows(None, specs, workers, out, "scan")
     qs = QuerySet.load(queries_path)
     config.require_runtime_chemistry(qs.manifest["chem"], "queries")
+    chem.self_check(qs.manifest["chem"]["fingerprint"])
     log("plan_start", files=len(specs))
     t_start = time.monotonic()
     plan = io_tables.plan_inputs(specs, chunk_rows, CATALOG_COLUMNS)
     identity = io_tables.input_identity(plan)
+    # Same definition as an index digest: contents plus column mapping and constants.
     target_digest = manifest.digest_obj({"chem": qs.manifest["chem"]["digest"],
-                                         "inputs": [[i["path"], i["sha256"]] for i in identity]})
+                                         "inputs": io_tables.definition_digest_fields(plan)})
     state = {"command": "scan", "queries": qs.digest, "inputs": identity, "run": run_cfg.digest,
              "chunk_rows": chunk_rows}
     out, resumed = manifest.prepare_output(out, state, force)
@@ -323,15 +325,24 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
     t_plan = time.monotonic()
     stage = run_staged(out, ledger, "scan", tasks, io_tables.iter_payloads(plan, done), _scan_chunk,
                        workers, _init_scan, initargs, log, FaultCounter())
+    io_tables.verify_unhashed_inputs(plan)
     t_scan = time.monotonic()
 
-    hit_parts, edit_parts = [], []
-    for task, _ in tasks:
-        for rel in ledger.get(task)["outputs"]:
+    hit_parts, edit_parts, indexed, chunk_files = [], [], [], []
+    for (task, chunk_id), chunk in zip(tasks, plan["chunks"]):
+        outputs = ledger.get(task)["outputs"]
+        files = {}
+        for rel, digest in outputs.items():
             if rel.endswith(".hits.parquet"):
                 hit_parts.append(out / rel)
+                indexed.append((chunk_id, out / rel))
             elif rel.endswith(".edits.parquet"):
                 edit_parts.append(out / rel)
+            else:
+                files[rel.split("/")[0]] = digest          # hit_rows / rejected
+        chunk_files.append({"chunk_id": chunk_id, "row_start": chunk["row_start"], "n_rows": chunk["n_rows"],
+                            **({"input_sha256": chunk["sha256"]} if "sha256" in chunk else {}), "files": files})
+    runs.write_hit_index(out, indexed)
     results = [stage["results"][task] for task, _ in tasks]
     rejected_by_reason = {r: sum(c["rejected"][r] for c in results) for r in chem.REJECT_REASONS}
     compared = {
@@ -353,7 +364,8 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
         "chem": qs.manifest["chem"],
         "run_config": run_cfg.to_json(),
         "compared": compared,
-    })
+        "chunks": chunk_files,
+    }, extra_files=(runs.HIT_INDEX,))
     shutil.rmtree(out / "_parts", ignore_errors=True)
     log("published", out=str(out))
     # Load figures depend on worker count and cache state; they are reported, not persisted.

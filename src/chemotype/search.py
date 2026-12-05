@@ -74,6 +74,8 @@ class SearchContext:
 
 
 def _search_shard(shard: int) -> dict:
+    if "error" in _S:
+        raise _S["error"]
     index: Index = _S["index"]
     ctx: SearchContext = _S["ctx"]
     engine: str = _S["engine"]
@@ -246,9 +248,16 @@ def _reference_shard(sh, ctx: SearchContext):
 
 def _init_search(index_path: str, queries_path: str, threshold: str, edit_rules: tuple, engine: str,
                  out: str, device_queue=None) -> None:
+    _S.clear()
     if engine == "gpu":
         from . import kernel_gpu
-        kernel_gpu.use_device(device_queue.get())    # one device per worker process
+        try:
+            kernel_gpu.use_device(device_queue.get())    # one device per worker process
+        except ScafError as exc:
+            # Raised from the first task instead: an exception in a pool initializer would
+            # only surface as "a worker process died".
+            _S["error"] = exc
+            return
     # Keep initializer arguments tiny: a large pickle makes the parent wait for each
     # spawned worker to boot before it can start the next one. The edit table is read here.
     qs = QuerySet.load(queries_path)
@@ -263,6 +272,10 @@ def choose_engine(requested: str, pairs: int, workers: int, gpu_devices: str, gp
     from . import gpuinfo
     if requested == "gpu":
         return "gpu", gpuinfo.select_devices(gpu_devices, gpu_count), "--engine gpu"
+    import importlib.util
+    if importlib.util.find_spec("cupy") is None:
+        # NVML can list GPUs on a machine whose scaf has no GPU backend at all.
+        return "cpu", [], "auto: CuPy is not installed (CPU build)"
     variant = kernel_cpu.kernel_info().get("native_variant", "numpy") \
         if kernel_cpu.active_kernel() == "native" else "numpy"
     cpu_workers = max(1, min(workers, 1 + pairs // PAIRS_PER_WORKER))
@@ -290,6 +303,7 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
         config.require_runtime_chemistry(qs.manifest["chem"], "queries")
     pairs = index.manifest["counts"]["unique_scaffolds"] * len(qs.keys)
     requested = engine
+    cpu_workers = workers
     engine, devices, engine_reason = choose_engine(requested, pairs, workers, gpu_devices, gpu_count)
     device_queue = None
     if engine == "gpu":
@@ -317,8 +331,24 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
     initargs = (str(index.path), str(qs.path), run_cfg.search_threshold.text, run_cfg.edit_rules,
                 engine, str(out), device_queue)
     started = time.monotonic()
-    stage = run_staged(out, ledger, "search", tasks, todo, _search_shard, workers, _init_search,
-                       initargs, log, FaultCounter())
+    faults = FaultCounter()
+    try:
+        stage = run_staged(out, ledger, "search", tasks, todo, _search_shard, workers, _init_search,
+                           initargs, log, faults)
+    except ScafError as exc:
+        if not (requested == "auto" and engine == "gpu" and exc.code == "GPU_UNAVAILABLE"):
+            raise
+        # auto promised a result, not a GPU: the device or CuPy failed to start, so finish
+        # on the CPU. Shards the GPU already finished are kept (the tables are the same).
+        log("engine_fallback", reason=exc.message)
+        engine, devices = "cpu", []
+        engine_reason = f"auto: GPU could not be started ({exc.message}); used the CPU"
+        workers = max(1, min(cpu_workers, 1 + pairs // PAIRS_PER_WORKER))
+        todo = [s for task, s in tasks if ledger.get(task) is None]
+        initargs = (str(index.path), str(qs.path), run_cfg.search_threshold.text, run_cfg.edit_rules,
+                    engine, str(out), None)
+        stage = run_staged(out, ledger, "search", tasks, todo, _search_shard, workers, _init_search,
+                           initargs, log, faults)
     score_s = time.monotonic() - started
 
     hit_parts, edit_parts = [], []

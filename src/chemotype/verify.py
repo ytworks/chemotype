@@ -43,6 +43,33 @@ def _file_checksums(checks: _Checks, root: Path, files: dict, name: str) -> None
     checks.add(name, not bad, "" if not bad else f"changed or missing: {bad[:5]}", files=len(files))
 
 
+def _chunk_file_checksums(checks: _Checks, root: Path, mf: dict, deep: bool) -> None:
+    """Per-chunk row files (catalog rows, hit rows, rejected rows) against the manifest.
+
+    These files are what a compound export copies from, so an edit to them must not
+    go unnoticed. Hashing them reads every byte, hence --deep.
+    """
+    name = "chunk_file_checksums"
+    if mf.get("synthetic"):
+        checks.skip(name, "synthetic benchmark index: it has no catalog rows")
+        return
+    if not deep:
+        checks.skip(name, "needs --deep")
+        return
+    bad, files = [], 0
+    for chunk in mf.get("chunks", []):
+        for kind, digest in chunk.get("files", {}).items():
+            rel = f"{kind}/chunk-{chunk['chunk_id']:06d}.parquet"
+            files += 1
+            if not (root / rel).is_file() or manifest.sha256_file(root / rel) != digest:
+                bad.append(rel)
+        extra = [kind for kind in ("catalog_rows", "hit_rows", "rejected")
+                 if kind not in chunk.get("files", {})
+                 and (root / kind / f"chunk-{chunk['chunk_id']:06d}.parquet").exists()]
+        bad += [f"{kind}/chunk-{chunk['chunk_id']:06d}.parquet (not in the manifest)" for kind in extra]
+    checks.add(name, not bad, "" if not bad else f"changed, missing or unexpected: {bad[:5]}", files=files)
+
+
 def _verify_queries(path: Path, mf: dict, deep: bool, checks: _Checks) -> None:
     _file_checksums(checks, path, mf["files"], "file_checksums")
     qs = queries_mod.QuerySet.load(path)
@@ -107,6 +134,7 @@ def _verify_index(path: Path, mf: dict, deep: bool, checks: _Checks) -> None:
         checks.add("catalog_rows_complete", catalog_rows == counts["input_rows"] and not missing,
                    f"bad or missing chunks: {missing[:5]}" if missing else "", rows=catalog_rows)
     checks.add("rejected_rows_complete", rejected_rows == counts["rejected_rows"], rows=rejected_rows)
+    _chunk_file_checksums(checks, path, mf, deep)
 
     total_rows = total_keys = 0
     problems: list[str] = []
@@ -255,21 +283,48 @@ def _verify_run(path: Path, mf: dict, deep: bool, index_path, checks: _Checks) -
         checks.add("expansion_counts_match", bad == 0,
                    f"{bad} hits disagree with the index" if bad else "", hits=len(members))
     else:
-        per_key: dict[tuple[str, str], int] = {}
-        files = sorted((path / "hit_rows").glob("chunk-*.parquet"))
-        row_ids = []
-        for f in files:
-            t = pq.read_table(f, columns=["row_id", "kind", "target_key"])
-            for k, tk in zip(t["kind"].to_pylist(), t["target_key"].to_pylist()):
-                per_key[(k, tk)] = per_key.get((k, tk), 0) + 1
-            row_ids.append(t["row_id"].to_numpy())
-        bad = sum(1 for k, t, m in zip(kind, key, members) if per_key.get((k, t), 0) != m)
-        orphan = set(per_key) - set(zip(kind, key))
-        all_ids = np.concatenate(row_ids) if row_ids else np.zeros(0, dtype=np.uint64)
-        checks.add("expansion_counts_match",
-                   bad == 0 and not orphan and len(np.unique(all_ids)) == len(all_ids),
-                   f"{bad} hits disagree with hit_rows; {len(orphan)} scaffolds in hit_rows without a hit"
-                   if bad or orphan else "", hit_rows=int(len(all_ids)))
+        # Scan runs: the hit index must add up to the recorded counts (cheap), and with
+        # --deep the hit row files must contain exactly what the index says.
+        hit_index = runs.HitIndex(path)
+        index_rows: dict[tuple[str, str], int] = {}
+        per_chunk: dict[tuple[int, str, str], int] = {}
+        for code, k, chunk_id, count in zip(hit_index.kind.tolist(),
+                                            hit_index.key.to_pylist() if hit_index.n else [],
+                                            hit_index.chunk.tolist(), hit_index.count.tolist()):
+            name = chem.KINDS[code]
+            index_rows[(name, k)] = index_rows.get((name, k), 0) + count
+            per_chunk[(chunk_id, name, k)] = count
+        expected = {}
+        for k, t, m in zip(kind, key, members):
+            expected[(k, t)] = int(m)                # the same scaffold has the same rows in every group
+        checks.add("expansion_counts_match", index_rows == expected,
+                   "" if index_rows == expected else
+                   f"{sum(1 for x in expected if index_rows.get(x) != expected[x])} scaffolds disagree with "
+                   f"the hit index; {len(set(index_rows) - set(expected))} indexed scaffolds have no hit",
+                   scaffolds=len(expected), hit_rows=int(sum(index_rows.values())))
+        if deep:
+            actual: dict[tuple[int, str, str], int] = {}
+            total, unique_ids = 0, True
+            for chunk in mf.get("chunks", []):
+                f = path / "hit_rows" / f"chunk-{chunk['chunk_id']:06d}.parquet"
+                if not f.exists():
+                    continue
+                t = pq.read_table(f, columns=["row_id", "kind", "target_key"])
+                ids = t["row_id"].to_numpy()
+                total += len(ids)
+                lo, hi = chunk["row_start"], chunk["row_start"] + chunk["n_rows"]
+                if len(ids) and (len(np.unique(ids)) != len(ids) or ids.min() < lo or ids.max() >= hi
+                                 or (np.diff(ids.astype(np.int64)) <= 0).any()):
+                    unique_ids = False
+                for k, tk in zip(t["kind"].to_pylist(), t["target_key"].to_pylist()):
+                    slot = (chunk["chunk_id"], k, tk)
+                    actual[slot] = actual.get(slot, 0) + 1
+            checks.add("hit_rows_match_index", actual == per_chunk and unique_ids,
+                       "" if actual == per_chunk and unique_ids else
+                       "hit row files do not contain what the hit index describes", hit_rows=total)
+        else:
+            checks.skip("hit_rows_match_index", "needs --deep")
+        _chunk_file_checksums(checks, path, mf, deep)
         scanned = mf["compared"]
         checks.add("input_rows_accounted",
                    scanned["external_rows"] + scanned["rejected_rows"] == scanned["input_rows"]

@@ -21,6 +21,8 @@ ERROR_CODES: dict[str, tuple[int, str]] = {
                      "path not a directory, ...). Nothing was published; fix the cause and rerun the "
                      "same command to resume."),
     "SELFTEST_FAILED": (14, "`scaf doctor` ran its built-in example and a step failed or gave a wrong result."),
+    "CHEMISTRY_BROKEN": (15, "RDKit on this machine fails scaf's built-in chemistry check (a known molecule "
+                             "does not give its known scaffold or fingerprint). Nothing was processed."),
     "INTERNAL": (70, "Unexpected failure inside scaf. This is a bug."),
     "INTERRUPTED": (130, "The run was stopped by Ctrl-C or SIGTERM. Rerun the same command to resume "
                          "from the finished tasks."),

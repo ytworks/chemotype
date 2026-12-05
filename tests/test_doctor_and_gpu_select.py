@@ -5,9 +5,10 @@ from chemotype.errors import ScafError
 from helpers import scaf
 
 
-def dev(index, used_mb, total_mb=96000):
-    return {"index": index, "name": "X", "uuid": f"GPU-{index}", "memory_total_mb": total_mb,
-            "memory_used_mb": used_mb, "idle": used_mb / total_mb < gpuinfo.IDLE_USED_FRACTION}
+def dev(index, used_mb, total_mb=96000, processes=0, utilization=0):
+    record = {"index": index, "name": "X", "uuid": f"GPU-{index}", "memory_total_mb": total_mb,
+              "memory_used_mb": used_mb, "compute_processes": processes, "utilization_percent": utilization}
+    return {**record, **gpuinfo.idle_state(record)}
 
 
 def test_doctor_reports_environment_and_runs_the_example(capsys):

@@ -18,14 +18,54 @@ import os
 
 from .errors import ScafError
 
-# A device counts as idle when less than this fraction of its memory is in use.
-IDLE_USED_FRACTION = 0.05
+# When is a device "idle", i.e. safe for --gpu-devices auto to take?
+# 1. No compute process is running on it. NVML reports those on the host; inside a
+#    container it reports none (other containers' processes are in other PID
+#    namespaces), so this alone is not enough.
+# 2. Its memory use is at the level of an unused device. A job that holds a few GiB of
+#    a 96 GiB card is using the card, however small that is as a fraction.
+# 3. It is not computing right now.
+# A device that fails any of these can still be named explicitly with --gpu-devices.
+IDLE_MAX_USED_MB = 1024
+IDLE_MAX_UTILIZATION = 5
 
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
 
 class _Memory(ctypes.Structure):
     _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+
+class _Utilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class _Process(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint), ("used_memory", ctypes.c_ulonglong),
+                ("gpu_instance", ctypes.c_uint), ("compute_instance", ctypes.c_uint)]
+
+
+def _compute_processes(lib, handle) -> int | None:
+    """Number of compute processes of *other* programs on a device, or None if NVML cannot say."""
+    func = getattr(lib, "nvmlDeviceGetComputeRunningProcesses_v3", None)
+    if func is None:
+        return None
+    count = ctypes.c_uint(0)
+    status = func(handle, ctypes.byref(count), None)
+    if status == 0:
+        return 0
+    if status != 7:                     # 7 = INSUFFICIENT_SIZE: there are `count` processes
+        return None
+    for _ in range(3):                  # the list can grow between the two calls
+        capacity = count.value + 8
+        infos = (_Process * capacity)()
+        count = ctypes.c_uint(capacity)
+        status = func(handle, ctypes.byref(count), infos)
+        if status == 0:
+            return sum(1 for i in range(count.value) if infos[i].pid != os.getpid())
+        if status != 7:
+            return None
+    return int(count.value)
 
 
 def _nvml_devices() -> list[dict] | None:
@@ -54,10 +94,14 @@ def _nvml_devices() -> list[dict] | None:
             if lib.nvmlDeviceGetName(handle, name, 96) != 0 or lib.nvmlDeviceGetUUID(handle, uuid, 96) != 0 \
                     or lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(memory)) != 0:
                 return None
+            utilization = _Utilization()
+            has_util = lib.nvmlDeviceGetUtilizationRates(handle, ctypes.byref(utilization)) == 0
             devices.append({"name": name.value.decode("utf-8", "replace"),
                             "uuid": uuid.value.decode("ascii", "replace"),
                             "memory_total_mb": memory.total // (1 << 20),
-                            "memory_used_mb": memory.used // (1 << 20)})
+                            "memory_used_mb": memory.used // (1 << 20),
+                            "utilization_percent": int(utilization.gpu) if has_util else None,
+                            "compute_processes": _compute_processes(lib, handle)})
         return devices
     finally:
         lib.nvmlShutdown()
@@ -73,11 +117,16 @@ def _apply_visible(devices: list[dict]) -> list[dict] | None:
     visible = []
     for token in (t.strip() for t in spec.split(",")):
         match = None
-        if token.isdigit() and int(token) < len(devices):
-            match = devices[int(token)]
+        if token.isdigit():
+            if int(token) < len(devices):
+                match = devices[int(token)]
         elif token.startswith("GPU-"):
             hits = [d for d in devices if d["uuid"].startswith(token)]
             match = hits[0] if len(hits) == 1 else None
+        elif token:
+            # MIG instances ("MIG-<uuid>", "MIG-GPU-<uuid>/<gi>/<ci>") and anything else CUDA
+            # may understand: this list of whole GPUs cannot describe them. Let CUDA enumerate.
+            return None
         if match is None or match in visible:
             break                        # CUDA stops at the first invalid entry
         visible.append(match)
@@ -96,7 +145,8 @@ def _cupy_devices() -> list[dict]:
         for index in range(cupy.cuda.runtime.getDeviceCount()):
             free, total = cupy.cuda.Device(index).mem_info
             devices.append({"name": None, "uuid": None, "memory_total_mb": total // (1 << 20),
-                            "memory_used_mb": (total - free) // (1 << 20)})
+                            "memory_used_mb": (total - free) // (1 << 20),
+                            "utilization_percent": None, "compute_processes": None})
         return devices
     except Exception as exc:
         raise ScafError("GPU_UNAVAILABLE", f"no usable CUDA device: {exc}",
@@ -114,9 +164,33 @@ def visible_devices() -> list[dict]:
         devices = _cupy_devices()
     out = []
     for index, device in enumerate(devices):
-        used = device["memory_used_mb"] / device["memory_total_mb"] if device["memory_total_mb"] else 1.0
-        out.append({"index": index, **device, "idle": used < IDLE_USED_FRACTION})
+        record = {"index": index, **device, **idle_state(device)}
+        if index in _HELD and not record["idle"] and not device.get("compute_processes"):
+            # The memory in use is (at least partly) this process's own: it already runs on
+            # this device, so the device is not somebody else's.
+            record.update(idle=True, busy_reason=None, held_by_this_process=True)
+        out.append(record)
     return out
+
+
+_HELD: set[int] = set()
+
+
+def mark_held(device: int) -> None:
+    """Called when this process creates its CUDA context on a device."""
+    _HELD.add(device)
+
+
+def idle_state(device: dict) -> dict:
+    """{"idle": bool, "busy_reason": why not} for one device record."""
+    reasons = []
+    if device.get("compute_processes"):
+        reasons.append(f"{device['compute_processes']} compute process(es) running")
+    if device["memory_used_mb"] > IDLE_MAX_USED_MB:
+        reasons.append(f"{device['memory_used_mb']} MiB of memory in use")
+    if (device.get("utilization_percent") or 0) > IDLE_MAX_UTILIZATION:
+        reasons.append(f"{device['utilization_percent']}% utilization")
+    return {"idle": not reasons, "busy_reason": "; ".join(reasons) or None}
 
 
 def select_devices(spec: str = "auto", count: int = 1, devices: list[dict] | None = None) -> list[int]:

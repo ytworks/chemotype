@@ -23,6 +23,7 @@ from .reference import REASON_NAMES, reason_names
 GROUP_HITS = "group_hits.parquet"
 EDIT_EVIDENCE = "edit_evidence.parquet"
 GROUP_COUNTS = "group_counts.parquet"
+HIT_INDEX = "hit_index.arrow"
 
 PART_SCHEMA = pa.schema([
     ("group_index", pa.uint32()), ("kind_code", pa.uint8()), ("target_key", pa.binary()),
@@ -57,8 +58,74 @@ def _reason_text(bits: int) -> str:
     return "+".join(reason_names(bits))
 
 
+def write_hit_index(out: Path, parts: list[tuple[int, Path]]) -> None:
+    """Scan runs: how many hit rows of each scaffold every chunk holds.
+
+    Rows of one scaffold are spread over the ``hit_rows/chunk-*.parquet`` files in
+    ascending row order. With this table an export can read exactly the chunks and
+    row ranges it needs instead of all rows of the scaffold. Sorted by
+    (kind, target_key, chunk_id); written as a memory-mappable Arrow file.
+    """
+    tables = []
+    for chunk_id, path in parts:
+        table = pq.read_table(path, columns=["kind_code", "target_key", "member_count"])
+        tables.append(table.append_column("chunk_id", pa.array(np.full(table.num_rows, chunk_id, dtype=np.uint32))))
+    schema = pa.schema([("kind_code", pa.uint8()), ("target_key", pa.string()),
+                        ("chunk_id", pa.uint32()), ("row_count", pa.uint64())])
+    if not tables:
+        manifest.write_arrow_atomic(schema.empty_table(), out / HIT_INDEX)
+        return
+    # The same (scaffold, chunk) appears once per group that adopted it, always with the same count.
+    merged = pa.concat_tables(tables).group_by(["kind_code", "target_key", "chunk_id"], use_threads=False) \
+        .aggregate([("member_count", "min"), ("member_count", "max")])
+    if not pc.all(pc.equal(merged["member_count_min"], merged["member_count_max"])).as_py():
+        raise ScafError("INTERNAL", "a chunk reports two different row counts for one scaffold")
+    merged = merged.take(pc.sort_indices(merged, sort_keys=[
+        ("kind_code", "ascending"), ("target_key", "ascending"), ("chunk_id", "ascending")]))
+    manifest.write_arrow_atomic(pa.table({
+        "kind_code": merged["kind_code"],
+        "target_key": merged["target_key"].cast(pa.string()),
+        "chunk_id": merged["chunk_id"],
+        "row_count": merged["member_count_min"],
+    }).cast(schema).combine_chunks(), out / HIT_INDEX)
+
+
+class HitIndex:
+    """Read access to hit_index.arrow (memory-mapped, binary-searched)."""
+
+    def __init__(self, run: Path):
+        path = Path(run) / HIT_INDEX
+        try:
+            table = pa.ipc.open_file(pa.memory_map(str(path), "r")).read_all().combine_chunks()
+        except Exception as exc:
+            raise ScafError("INDEX_CORRUPT", f"{path} is unreadable: {exc}",
+                            hint="Rerun `scaf scan` to recreate the run.") from exc
+        self.n = table.num_rows
+        self.kind = table["kind_code"].to_numpy() if self.n else np.zeros(0, dtype=np.uint8)
+        self.key = table["target_key"].chunk(0) if self.n else None
+        self.chunk = table["chunk_id"].to_numpy() if self.n else np.zeros(0, dtype=np.uint32)
+        self.count = table["row_count"].to_numpy().astype(np.int64) if self.n else np.zeros(0, dtype=np.int64)
+
+    def _bound(self, want: tuple[int, bytes], upper: bool) -> int:
+        lo, hi = 0, self.n
+        while lo < hi:
+            mid = (lo + hi) // 2
+            here = (int(self.kind[mid]), self.key[mid].as_py().encode("utf-8"))
+            if here < want or (upper and here == want):
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def chunks_of(self, kind: str, key: str) -> tuple[np.ndarray, np.ndarray]:
+        """(chunk ids ascending, hit rows of this scaffold in each)."""
+        want = (chem.KIND_CODE[kind], key.encode("utf-8"))
+        start, stop = self._bound(want, False), self._bound(want, True)
+        return self.chunk[start:stop], self.count[start:stop]
+
+
 def finish_run(out: Path, qs: QuerySet, run_id: str, hit_parts: list[Path], edit_parts: list[Path],
-               sum_members: bool, extra: dict) -> dict:
+               sum_members: bool, extra: dict, extra_files: tuple = ()) -> dict:
     """Merge per-task parts into the final tables and publish the run.
 
     ``sum_members`` is True for scans, where the same (group, scaffold) shows
@@ -158,6 +225,7 @@ def finish_run(out: Path, qs: QuerySet, run_id: str, hit_parts: list[Path], edit
         "run_id": run_id,
         **extra,
         "counts": counts,
-        "files": {name: manifest.sha256_file(out / name) for name in (GROUP_HITS, EDIT_EVIDENCE, GROUP_COUNTS)},
+        "files": {name: manifest.sha256_file(out / name)
+                  for name in (GROUP_HITS, EDIT_EVIDENCE, GROUP_COUNTS, *extra_files)},
     })
     return counts

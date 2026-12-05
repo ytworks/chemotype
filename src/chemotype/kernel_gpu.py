@@ -144,7 +144,7 @@ class CupyBackend:
     """CUDA backend bound to one device. Raises GPU_UNAVAILABLE if it cannot run."""
 
     def __init__(self, device: int = 0):
-        from . import gpuinfo  # noqa: F401  (fixes CUDA_DEVICE_ORDER before CUDA starts)
+        from . import gpuinfo  # (importing it fixes CUDA_DEVICE_ORDER before CUDA starts)
         try:
             import cupy
         except Exception as exc:
@@ -167,6 +167,7 @@ class CupyBackend:
                      "--gpus, or run with --engine cpu.") from exc
         self.cp = cupy
         self.device = device
+        gpuinfo.mark_held(device)
         self._out = None
         self._tile_sink = None
         self._pinned = None

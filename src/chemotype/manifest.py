@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -25,6 +26,18 @@ from .errors import ScafError
 MANIFEST = "manifest.json"
 STATE = "_state.json"
 TASKS = "_tasks"
+TOOL = "scaf"                       # written into every manifest and state file
+ARTIFACTS = ("queries", "index", "run")
+COMMANDS_WITH_STATE = ("cluster", "build", "search", "scan")
+# Everything scaf itself puts at the top level of an output directory. --force refuses
+# to delete a directory that holds anything else.
+OWN_ENTRIES = frozenset({
+    MANIFEST, STATE, TASKS, "_parts", "spill",
+    "query_members.parquet", "query_scaffolds.parquet", "query_edits.parquet", "rejected.parquet",
+    "catalog_rows", "rejected", "shards",
+    "group_hits.parquet", "edit_evidence.parquet", "group_counts.parquet", "hit_rows", "hit_index.arrow",
+})
+_TMP_NAME = re.compile(r"^\..+\.tmp(-\d+)?$")
 _BLOCK = 1 << 22
 
 
@@ -101,14 +114,40 @@ def load_manifest(path, artifact: str | None = None) -> dict:
         raise ScafError("INDEX_CORRUPT",
                         f"{mf} has format_version {data.get('format_version')!r}, "
                         f"this scaf reads {FORMAT_VERSION}")
+    if data.get("tool") != TOOL or data.get("artifact") not in ARTIFACTS:
+        raise ScafError("INPUT_INVALID", f"{path} was not created by scaf ({mf} is another tool's file)")
     if artifact and data.get("artifact") != artifact:
         raise ScafError("INPUT_INVALID",
                         f"{path} is a {data.get('artifact')!r} artifact, expected {artifact!r}")
     return data
 
 
-def _is_scaf_dir(path: Path) -> bool:
-    return (path / MANIFEST).exists() or (path / STATE).exists()
+def _read_own(path: Path):
+    """The JSON object in ``path`` if it is a file scaf wrote, else None."""
+    try:
+        data = read_json(path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("tool") != TOOL:
+        return None
+    return data
+
+
+def removable(out: Path) -> tuple[bool, list[str]]:
+    """May --force delete this directory? Returns (it is scaf's, entries that are not).
+
+    The directory must identify itself as scaf's: a manifest naming a scaf artifact,
+    or the state file of an interrupted scaf command - the mere presence of a file
+    called manifest.json proves nothing. And it must hold nothing scaf does not
+    create, so a stray file put next to the outputs is never deleted with them.
+    """
+    manifest_data = _read_own(out / MANIFEST) if (out / MANIFEST).exists() else None
+    state_data = _read_own(out / STATE) if (out / STATE).exists() else None
+    own = bool(manifest_data and manifest_data.get("artifact") in ARTIFACTS) or \
+        bool(state_data and state_data.get("command") in COMMANDS_WITH_STATE)
+    foreign = sorted(e.name for e in out.iterdir()
+                     if e.name not in OWN_ENTRIES and not _TMP_NAME.match(e.name))
+    return own, foreign
 
 
 def prepare_output(out, state: dict, force: bool) -> tuple[Path, bool]:
@@ -119,7 +158,7 @@ def prepare_output(out, state: dict, force: bool) -> tuple[Path, bool]:
     or published one is only replaced with ``force``, and only if scaf made it.
     """
     out = Path(out)
-    state = json.loads(canonical_json(state))  # compare in JSON terms
+    state = json.loads(canonical_json({"tool": TOOL, **state}))  # compare in JSON terms
     resumed = False
     if out.exists():
         if not out.is_dir():
@@ -136,11 +175,19 @@ def prepare_output(out, state: dict, force: bool) -> tuple[Path, bool]:
             if not published and previous == state and not force:
                 resumed = True
             elif force:
-                if not _is_scaf_dir(out):
+                own, foreign = removable(out)
+                if not own:
                     raise ScafError(
                         "OUTPUT_EXISTS",
                         f"{out} is not empty and was not created by scaf; refusing to delete it",
                         hint="Choose a new or empty --out directory.")
+                if foreign:
+                    raise ScafError(
+                        "OUTPUT_EXISTS",
+                        f"{out} holds {len(foreign)} entr{'y' if len(foreign) == 1 else 'ies'} scaf did "
+                        "not create; refusing to delete the directory",
+                        hint="Move those files away, or choose another --out.",
+                        details={"foreign_entries": foreign[:20]})
                 shutil.rmtree(out)
             elif not published and previous is not None:
                 changed = _input_change(previous, state)
@@ -179,6 +226,7 @@ def _input_change(previous: dict, state: dict) -> str | None:
 def publish(out: Path, manifest: dict) -> None:
     """Publish the artifact: write manifest.json once and drop the working state."""
     manifest = dict(manifest)
+    manifest["tool"] = TOOL
     manifest["format_version"] = FORMAT_VERSION
     write_json_atomic(out / MANIFEST, manifest)
     try:

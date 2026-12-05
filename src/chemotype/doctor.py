@@ -159,8 +159,15 @@ def run_doctor(selftest: bool = True, log=lambda *a, **k: None) -> dict:
                       "--engine auto falls back to it.")
     elif any(not d["idle"] for d in gpu["devices"]):
         busy = [d["index"] for d in gpu["devices"] if not d["idle"]]
-        advice.append(f"GPU(s) {busy} are in use by other processes; --gpu-devices auto avoids them.")
+        advice.append(f"GPU(s) {busy} are in use (see busy_reason); --gpu-devices auto avoids them.")
     report["advice"] = advice
+    try:
+        chem.self_check()
+        report["chemistry"] = {"ok": True}
+    except ScafError as exc:
+        # The most important thing doctor can find: nothing else can work.
+        report["chemistry"] = {"ok": False, "error": exc.message}
+        raise ScafError(exc.code, exc.message, hint=exc.hint, details=report) from exc
     if selftest:
         idle = gpu.get("idle_devices") or [None]
         report["selftest"] = _selftest(gpu["usable"], idle[0], log)

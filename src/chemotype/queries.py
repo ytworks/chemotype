@@ -30,6 +30,7 @@ EDITS = "query_edits.parquet"
 
 
 def run_cluster(seeds_path, cfg: ChemConfig, out, force: bool = False, log=None) -> dict:
+    chem.self_check(cfg.fingerprint)
     spec = make_file_spec(seeds_path, str(seeds_path), {"seed_id": "seed_id", "smiles": "smiles"})
     plan, cols = io_tables.read_all(spec, ["seed_id", "smiles"])
     seed_ids, smiles = cols["seed_id"], cols["smiles"]

@@ -102,6 +102,12 @@ TABLES = {
         "columns": {"run_id": "string", "group_id": "string", "scaffold_count": "uint64",
                     "compound_count": "uint64, external input rows; a row can count in several groups"},
     },
+    "run/hit_index.arrow": {
+        "row": "scan runs only: how many hit rows of a scaffold each chunk holds (lets export read exact row ranges)",
+        "order": ["kind_code", "target_key", "chunk_id"],
+        "columns": {"kind_code": "uint8, 0 = ACYCLIC, 1 = RING", "target_key": "string",
+                    "chunk_id": "uint32", "row_count": "uint64"},
+    },
     "run/hit_rows/chunk-NNNNNN.parquet": {
         "row": "scan runs only: one external row whose scaffold was adopted by at least one group",
         "columns": {"row_id": "uint64", "source_id": "string", "vendor_id": "string",
@@ -174,6 +180,14 @@ def describe(commands: list[dict]) -> dict:
             "stderr": "progress as JSON Lines (use --quiet to silence); never contains results",
             "exit_status": "0 on success, otherwise the status of the error code",
             "interaction": "none; nothing is overwritten without --force",
+            "force": "--force deletes an output directory only if it identifies itself as scaf's (manifest or "
+                     "state file carrying tool = scaf) and holds nothing scaf did not create; otherwise "
+                     "OUTPUT_EXISTS. An export is replaced only file by file, from its own record.",
+            "inputs_are_snapshots": "every TSV chunk is checked against the SHA-256 taken when the run was "
+                                    "planned, Parquet files against size/mtime per read and SHA-256 before "
+                                    "publishing; a file that changes mid-run ends in CHECKSUM_CHANGED",
+            "identity": "index_digest and run_id cover file contents plus the catalog definition (column "
+                        "mapping, per-file constants) and the chemistry settings",
             "resume": "rerunning an interrupted build/search/scan with identical inputs and settings "
                       "continues from its finished tasks",
             "determinism": "identical inputs and settings give byte-identical tables; search, scan and "

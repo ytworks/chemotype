@@ -247,6 +247,7 @@ def run_staged(out: Path, ledger: manifest.Ledger, stage: str, tasks: list[tuple
 
 def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chunk_rows: int | None = None,
               force: bool = False, log=lambda *a, **k: None) -> dict:
+    chem.self_check(cfg.fingerprint)
     if chunk_rows is None:
         chunk_rows = io_tables.resolve_chunk_rows(None, specs, workers, out, "build")
     log("plan_start", files=len(specs), chunk_rows=chunk_rows)
@@ -276,6 +277,7 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
     done = {cid for task, cid in chunk_tasks if ledger.get(task) is not None}
     stage1 = run_staged(out, ledger, "chunk", chunk_tasks, io_tables.iter_payloads(plan, done),
                         _build_chunk, workers, _init_worker, initargs, log, faults)
+    io_tables.verify_unhashed_inputs(plan)
     timings["normalize_s"] = lap()
     spill_bytes = sum(f.stat().st_size for f in (out / "spill").glob("*.arrow"))
 
@@ -314,7 +316,16 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
                 "n_keys": record["result"]["n_keys"], "n_rows": record["result"]["n_rows"],
                 "files": {Path(rel).name: digest for rel, digest in record["outputs"].items()}}
     chem_json = cfg.to_json()
-    digest = manifest.digest_obj({"chem": cfg.digest, "inputs": [[i["path"], i["sha256"]] for i in identity]})
+    # The digest identifies the stored rows: file contents *and* how they were read
+    # (column mapping, per-file constants). Two builds of the same bytes with different
+    # catalog definitions are different indexes.
+    digest = manifest.digest_obj({"chem": cfg.digest, "inputs": io_tables.definition_digest_fields(plan)})
+    chunk_files = {}
+    for task, cid in chunk_tasks:
+        outputs = ledger.get(task)["outputs"]
+        name = chunk_name(cid)
+        chunk_files[cid] = {kind: outputs[f"{kind}/{name}.parquet"] for kind in ("catalog_rows", "rejected")
+                            if f"{kind}/{name}.parquet" in outputs}
     shutil.rmtree(out / "spill")
     manifest.publish(out, {
         "artifact": "index",
@@ -323,7 +334,8 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
         "inputs": identity,
         "chunk_rows": chunk_rows,
         "chunks": [{"chunk_id": c["chunk_id"], "file": c["file"], "row_start": c["row_start"],
-                    "n_rows": c["n_rows"]} for c in plan["chunks"]],
+                    "n_rows": c["n_rows"], **({"input_sha256": c["sha256"]} if "sha256" in c else {}),
+                    "files": chunk_files[c["chunk_id"]]} for c in plan["chunks"]],
         "row_id_dtype": "uint32" if row_dtype == "<u4" else "uint64",
         "n_shards": keys.N_SHARDS,
         "shards": shard_files,
