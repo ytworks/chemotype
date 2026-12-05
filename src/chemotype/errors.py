@@ -33,6 +33,10 @@ class ScafError(Exception):
         self.hint = hint
         self.details = details or {}
 
+    def __reduce__(self):
+        # Keep all fields when the error crosses a process boundary.
+        return (ScafError, (self.code, self.message, self.hint, self.details))
+
     @property
     def exit_status(self) -> int:
         return ERROR_CODES[self.code][0]
