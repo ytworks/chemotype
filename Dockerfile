@@ -18,8 +18,11 @@ ARG VARIANT=cpu
 FROM python:3.12-slim-bookworm AS runtime-cpu
 
 FROM python:3.12-slim-bookworm AS runtime-gpu
+# CuPy caches compiled kernels under $HOME by default, which is the mounted data
+# directory for this image; keep the cache out of the user's data.
 ENV NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    CUPY_CACHE_DIR=/tmp/cupy-cache
 
 FROM runtime-${VARIANT} AS runtime-base
 

@@ -6,7 +6,8 @@ within the tile (maximum score, ties to the smallest reference rank), and
 compacts what is left; only those hits travel back to the host, which merges
 tiles.
 A tile is 32,768 external x 64 reference scaffolds by default, i.e. a 4 MiB
-uint16 result buffer. On device out-of-memory the block size is halved and the
+uint16 result buffer; with fewer external scaffolds per block the tile takes
+proportionally more references. On device out-of-memory the block size is halved and the
 unfinished block retried; if the smallest block still does not fit, that block
 is computed by the CPU kernel. Results must equal the CPU kernel exactly.
 
@@ -161,10 +162,14 @@ def similarity_hits(targets: np.ndarray, b: np.ndarray, refs: np.ndarray, a: np.
     stats.setdefault("gpu_blocks_on_cpu", 0)
     b = np.asarray(b, dtype=np.int64)
     a = np.asarray(a, dtype=np.int64)
+    block = max(min(tile_targets, n), 1)
+    # A launch costs the same whether the tile is full or not, so when there are few
+    # targets the reference side of the tile is widened to keep the same number of cells.
+    refs_per_tile = min(m, max(tile_refs, (tile_targets * tile_refs) // block))
     # Per reference tile: the ON-count window any of its members can hit.
     ref_tiles = []
-    for j0 in range(0, m, tile_refs):
-        j1 = min(m, j0 + tile_refs)
+    for j0 in range(0, m, refs_per_tile):
+        j1 = min(m, j0 + refs_per_tile)
         bounds = [thr.bounds(int(x)) for x in a[j0:j1]]
         ref_tiles.append((j0, j1, min(lo for lo, _ in bounds), max(hi for _, hi in bounds)))
 
@@ -192,7 +197,6 @@ def similarity_hits(targets: np.ndarray, b: np.ndarray, refs: np.ndarray, a: np.
         on_cpu(0, n)
         return out_r[0], out_t[0], out_c[0]
 
-    block = max(min(tile_targets, n), 1)
     t0 = 0
     while t0 < n:
         t1 = min(n, t0 + block)

@@ -41,7 +41,8 @@ unprivileged `scaf` user.
 | Build | Command |
 |---|---|
 | CPU | `docker build -t chemotype .` |
-| GPU (CuPy, CUDA 12) | `docker build -t chemotype:gpu --build-arg VARIANT=gpu .` then `docker run --gpus all ... chemotype:gpu search --engine gpu ...` |
+| GPU (CuPy, CUDA 12) | `docker build -t chemotype:gpu --build-arg VARIANT=gpu .` then `docker run --gpus '"device=0"' ... chemotype:gpu search --engine gpu ...` |
+| GPU tests | `docker build -t chemotype:gpu-test --build-arg VARIANT=gpu --target test . && docker run --rm --gpus '"device=0"' chemotype:gpu-test` |
 | Tests | `docker build -t chemotype:test --target test . && docker run --rm chemotype:test` |
 
 Without Docker: `pip install .` (Python ≥ 3.10; add `.[gpu]` for CuPy).
@@ -94,13 +95,22 @@ Measured on one 128-thread host with generated molecules and 2,370 reference sca
 
 `search` and `scan` returned identical hits at both sizes, and `verify --deep` passed.
 
+GPU engine, measured on NVIDIA RTX PRO 6000 Blackwell (one device, driver 595.112.07,
+CuPy 14.2, CUDA 12.9 wheels):
+
+- The full suite passes in the GPU test image with `--gpus` (122 passed, 2 skipped; the two
+  skipped tests only apply when no device is present). That includes the device kernel
+  against the CPU kernel, the device-side group maximum, recovery from a real
+  out-of-memory error, and `search --engine gpu` byte-identical to `--engine cpu`.
+- Kernel throughput: about 6 billion pairs/s on one GPU against 11 million pairs/s on one
+  CPU core (4,000,000 synthetic fingerprints x 1,024 references, every pair scored).
+- End to end on the 10 M-row index above (750 M possible pairs) the GPU engine took about
+  5 s and the CPU engine about 3.9 s: at this size start-up and per-shard I/O dominate, so
+  the GPU does not pay off yet. It has not been measured end to end at larger sizes.
+- The engine uses one device.
+
 Not verified:
 
-- **The CuPy GPU kernel has not been run on a real GPU.** Its tiling, device-side group
-  maximum, out-of-memory retry and CPU fallback are tested against the CPU kernel through
-  a NumPy stand-in, and both CUDA kernel bodies were compiled as plain C++ and checked
-  against brute force. Run `docker run --rm --gpus all chemotype:gpu-test` (the `test`
-  target built with `VARIANT=gpu`) on a GPU host to execute the three device tests.
 - Scale beyond 10 M rows, real vendor catalogs, and the comparison with FPSim2.
 - The thresholds (0.65 / 0.75) are starting values; chemical precision/recall on known
   series has not been evaluated.

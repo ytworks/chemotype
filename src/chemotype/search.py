@@ -114,9 +114,10 @@ def _kernel_shard(sh, ctx: SearchContext, engine: str, stats: dict):
             continue
         targets, b = sh.words[lo:hi], sh.on_bits(code)
         stats["pairs_possible"] += (hi - lo) * len(ref_ids)
-        for aj in a:
-            b_lo, b_hi = thr.bounds(int(aj))
-            stats["pairs_within_bounds"] += int(sh.popstart[code, min(b_hi, 2048) + 1] - sh.popstart[code, min(b_lo, 2049)])
+        pop = sh.popstart[code].astype(np.int64)
+        b_lo = (thr.p * a + thr.q - 1) // thr.q
+        b_hi = (thr.q * a) // thr.p
+        stats["pairs_within_bounds"] += int((pop[np.minimum(b_hi, 2048) + 1] - pop[np.minimum(b_lo, 2049)]).sum())
         if engine == "gpu":
             from . import kernel_gpu
             r, t, c = kernel_gpu.similarity_hits(targets, b, ref_words, a, thr, stats=stats,
