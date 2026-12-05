@@ -87,12 +87,40 @@ def _tmp_name(path: Path) -> Path:
     return path.with_name(f".{path.name}.tmp-{os.getpid()}")
 
 
+class _Atomic:
+    """Write to ``.<name>.tmp-<pid>`` and rename into place; the temporary file never
+    outlives a failure of this process (only a hard kill can leave one behind)."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.tmp = _tmp_name(self.path)
+
+    def __enter__(self) -> Path:
+        return self.tmp
+
+    def __exit__(self, kind, exc, tb):
+        if kind is not None:                 # writing failed
+            _unlink_quietly(self.tmp)
+            return False
+        try:
+            os.replace(self.tmp, self.path)
+        except BaseException:                # renaming failed
+            _unlink_quietly(self.tmp)
+            raise
+        return False
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def write_bytes_atomic(path, data: bytes) -> None:
-    path = Path(path)
-    tmp = _tmp_name(path)
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    with _Atomic(path) as tmp:
+        with open(tmp, "wb") as f:
+            f.write(data)
 
 
 def write_json_atomic(path, obj) -> None:
@@ -101,19 +129,15 @@ def write_json_atomic(path, obj) -> None:
 
 
 def write_parquet_atomic(table: pa.Table, path, row_group_size: int | None = None) -> None:
-    path = Path(path)
-    tmp = _tmp_name(path)
-    pq.write_table(table, tmp, compression="zstd", version="2.6", row_group_size=row_group_size)
-    os.replace(tmp, path)
+    with _Atomic(path) as tmp:
+        pq.write_table(table, tmp, compression="zstd", version="2.6", row_group_size=row_group_size)
 
 
 def write_arrow_atomic(table: pa.Table, path) -> None:
     """Uncompressed Arrow IPC file: readers memory-map it and touch only the rows they need."""
-    path = Path(path)
-    tmp = _tmp_name(path)
-    with pa.OSFile(str(tmp), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    os.replace(tmp, path)
+    with _Atomic(path) as tmp:
+        with pa.OSFile(str(tmp), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+            writer.write_table(table)
 
 
 def read_json(path) -> dict:

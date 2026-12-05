@@ -8,6 +8,7 @@ of rows written.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -94,15 +95,28 @@ _EXPORT_FILE = re.compile(r"^(groups|scaffolds|G\d+(\.part-\d{5})?)\.(parquet|ts
 #   4. The new files are moved out of STAGING into place, export.json last.
 #   5. The journal is deleted: this is the commit point. STAGING and PREVIOUS go.
 #
-# On a failure before the commit the switch is rolled back at once: new files leave,
-# old files return. If even that fails, or the process dies, the next export into the
-# directory finds the journal and does the same before it starts. After the commit
-# only leftovers can remain, and they are removed. Renames stay within one directory
-# tree, so they need no space for data.
+# On a failure before the commit the switch is rolled back at once. Rolling back is
+# itself a sequence of steps that can be interrupted, so it is written to be repeated
+# any number of times from any point:
+#
+#   a. phase "new": every file named in the new list is removed from the directory
+#      (all old files are in PREVIOUS at this point, so these are new ones); then the
+#      journal phase becomes "restore". From here on nothing is ever deleted again.
+#   b. phase "old" or "restore": whatever is in PREVIOUS is moved back. The directory
+#      holds no new file in either phase, so a moved-back file is never touched again.
+#   c. the journal is deleted; STAGING and PREVIOUS go.
+#
+# If the immediate rollback fails too, or the process dies, the next export into the
+# directory finds the journal and continues the rollback before it starts. After the
+# commit only leftovers can remain, and they are removed. Journal writes go through a
+# temporary file of a fixed form, which is removed on failure and recognised as a
+# leftover after a hard kill. Renames stay within one directory tree, so they need no
+# space for data.
 STAGING = ".scaf-export-staging"
 PREVIOUS = ".scaf-export-previous"
 JOURNAL = ".scaf-export-switch.json"
 _TMP_EXPORT = re.compile(r"^\.(?P<base>.+)\.tmp(-\d+)?$")
+_JOURNAL_TMP = re.compile(r"^\." + re.escape(JOURNAL) + r"\.tmp-\d+$")
 _rename = os.replace                     # the one renaming primitive (tests inject failures here)
 
 
@@ -130,7 +144,8 @@ def _read_journal(out: Path) -> dict:
         journal = manifest.read_json(out / JOURNAL)
     except (OSError, ValueError):
         journal = None
-    ok = isinstance(journal, dict) and journal.get("tool") == manifest.TOOL and journal.get("phase") in ("old", "new")
+    ok = isinstance(journal, dict) and journal.get("tool") == manifest.TOOL \
+        and journal.get("phase") in ("old", "new", "restore")
     if ok:
         names = journal.get("old", []) + journal.get("new", [])
         ok = all(isinstance(n, str) and _own_name(n) for n in names)
@@ -140,19 +155,53 @@ def _read_journal(out: Path) -> dict:
     return journal
 
 
-def _rollback(out: Path, journal: dict) -> None:
-    """Undo an unfinished switch: the directory holds the previous export again."""
-    previous = out / PREVIOUS
-    if journal["phase"] == "new":
-        for name in journal["new"]:          # every old file is in PREVIOUS: these are new ones
-            target = out / name
-            if target.is_file() and not target.is_symlink():
-                target.unlink()
-    if previous.is_dir():
-        for entry in sorted(previous.iterdir(), key=lambda e: e.name):
-            _rename(entry, out / entry.name)
-        previous.rmdir()
-    (out / JOURNAL).unlink()                 # back to the previous export: done
+def _write_journal(out: Path, journal: dict) -> None:
+    """Replace the journal atomically. Its temporary file never outlives a failure."""
+    tmp = out / f".{JOURNAL}.tmp-{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(journal, sort_keys=True))
+        _rename(tmp, out / JOURNAL)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _journal_temps(out: Path) -> list[Path]:
+    """Leftover temporary journals (a hard kill between writing one and renaming it)."""
+    found = []
+    for entry in out.iterdir():
+        if _JOURNAL_TMP.match(entry.name):
+            if entry.is_symlink() or not entry.is_file():
+                raise ScafError("OUTPUT_EXISTS", f"{entry} is not a scaf export journal",
+                                hint="Remove it yourself, or choose another --out.")
+            found.append(entry)
+    return found
+
+
+def _rollback(out: Path) -> None:
+    """Undo an unfinished switch. Safe to repeat, and to resume after an interruption."""
+    journal_path = out / JOURNAL
+    if journal_path.exists():
+        journal = _read_journal(out)
+        if journal["phase"] == "new":
+            for name in journal["new"]:      # every old file is in PREVIOUS: these are new ones
+                target = out / name
+                if target.is_file() and not target.is_symlink():
+                    target.unlink()
+            journal = {**journal, "phase": "restore"}
+            _write_journal(out, journal)     # from here on nothing is deleted again
+        previous = out / PREVIOUS
+        if previous.is_dir():
+            for entry in sorted(previous.iterdir(), key=lambda e: e.name):
+                _rename(entry, out / entry.name)
+            previous.rmdir()
+        journal_path.unlink()                # back to the previous export: done
+    for tmp in _journal_temps(out):
+        tmp.unlink()
     shutil.rmtree(out / STAGING, ignore_errors=True)
 
 
@@ -166,14 +215,15 @@ def recover(out) -> str | None:
     if not out.is_dir():
         return None
     journal_path, staging, previous = out / JOURNAL, out / STAGING, out / PREVIOUS
+    temps = _journal_temps(out)
     if journal_path.exists() or journal_path.is_symlink():
         if journal_path.is_symlink() or not journal_path.is_file():
             raise ScafError("OUTPUT_EXISTS", f"{journal_path} is not a scaf export journal")
-        journal = _read_journal(out)
+        _read_journal(out)
         for path in (staging, previous):
             if path.exists() or path.is_symlink():
                 _check_own_dir(path, allow_tmp=path == staging)
-        _rollback(out, journal)
+        _rollback(out)
         return "rolled back"
     done = None
     for path in (staging, previous):
@@ -181,26 +231,29 @@ def recover(out) -> str | None:
             _check_own_dir(path, allow_tmp=path == staging)
             shutil.rmtree(path)              # an aborted staging, or what a committed switch left
             done = "cleaned up"
+    for tmp in temps:                        # a journal that was never put in place
+        tmp.unlink()
+        done = "cleaned up"
     return done
 
 
 def _switch(out: Path, old: list[str], new: list[str]) -> None:
     """Replace the export files ``old`` with the staged files ``new`` (see above)."""
     journal = {"tool": manifest.TOOL, "phase": "old", "old": old, "new": new}
-    manifest.write_json_atomic(out / JOURNAL, journal)
     try:
+        _write_journal(out, journal)
         previous = out / PREVIOUS
         previous.mkdir()
         for name in old:
             if (out / name).is_file():
                 _rename(out / name, previous / name)
         journal["phase"] = "new"
-        manifest.write_json_atomic(out / JOURNAL, journal)
+        _write_journal(out, journal)
         for name in new:                     # export.json is last in the list
             _rename(out / STAGING / name, out / name)
     except BaseException as exc:
         try:
-            _rollback(out, _read_journal(out))
+            _rollback(out)
         except Exception as again:
             raise ScafError(
                 "IO_ERROR", f"replacing the export in {out} failed ({type(exc).__name__}: {exc}), and so did "

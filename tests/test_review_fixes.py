@@ -1197,3 +1197,170 @@ def test_parquet_input_is_decoded_once_in_chunk_sized_batches(capsys, tmp_path, 
         b = pq.read_table(tmp_path / "out-tsv" / "group_hits.parquet").drop_columns(["run_id"])
         assert a.equals(b)
     assert scaf(capsys, "verify", tmp_path / "out", "--deep")["failed"] == 0
+
+
+
+# ================================ fourth review round ===========================================
+
+def _switch_fixture(tmp_path, old_tree, new_tree):
+    """A directory holding ``old_tree`` with ``new_tree`` staged, as run_export leaves it before _switch."""
+    import shutil
+    out = tmp_path / "switch"
+
+    def reset():
+        if out.exists():
+            shutil.rmtree(out)
+        out.mkdir()
+        for name, data in old_tree.items():
+            (out / name).write_bytes(data)
+        (out / export.STAGING).mkdir()
+        for name, data in new_tree.items():
+            (out / export.STAGING / name).write_bytes(data)
+
+    old_names = sorted(old_tree)
+    new_names = sorted(n for n in new_tree if n != "export.json") + ["export.json"]
+    return out, reset, old_names, new_names
+
+
+class _Schedule:
+    """Replaces export._rename: raises the given exception at the given call numbers."""
+
+    def __init__(self, faults):
+        self.faults, self.calls = dict(faults), 0
+
+    def __call__(self, src, dst):
+        self.calls += 1
+        fault = self.faults.get(self.calls)
+        if fault is not None:
+            raise fault
+        return os.replace(src, dst)
+
+
+def test_rollback_can_be_interrupted_and_resumed_at_any_step(capsys, tmp_path, monkeypatch, exported_twice):
+    """Forward failure at every step, rollback interrupted at every step, recovery interrupted at every
+    step: every path ends in the complete previous export."""
+    import errno
+    out_a, run_b, expected_new = exported_twice
+    old_tree, new_tree = _tree(out_a), _tree(expected_new)
+    out, reset, old_names, new_names = _switch_fixture(tmp_path, old_tree, new_tree)
+
+    reset()
+    clean = _Schedule({})
+    monkeypatch.setattr(export, "_rename", clean)
+    export._switch(out, old_names, new_names)
+    forward_steps = clean.calls
+    assert _tree(out) == new_tree and forward_steps == 2 + len(old_names) + len(new_names)
+
+    enospc = OSError(errno.ENOSPC, "No space left on device")
+    checked = 0
+    for f in range(1, forward_steps + 1):
+        # how many renames does the rollback after a failure at step f take?
+        reset()
+        probe = _Schedule({f: enospc})
+        monkeypatch.setattr(export, "_rename", probe)
+        with pytest.raises(OSError):
+            export._switch(out, old_names, new_names)
+        assert _tree(out) == old_tree, f                       # the immediate rollback worked
+        rollback_steps = probe.calls - f
+        for r in range(1, rollback_steps + 1):
+            for r2 in range(0, rollback_steps + 1):
+                reset()
+                monkeypatch.setattr(export, "_rename", _Schedule({f: enospc, f + r: KeyboardInterrupt()}))
+                with pytest.raises(KeyboardInterrupt):
+                    export._switch(out, old_names, new_names)   # the process "dies" inside the rollback
+                if r2:
+                    monkeypatch.setattr(export, "_rename", _Schedule({r2: KeyboardInterrupt()}))
+                    try:
+                        export.recover(out)                     # ... and again inside the recovery
+                    except KeyboardInterrupt:
+                        pass
+                monkeypatch.setattr(export, "_rename", os.replace)
+                export.recover(out)
+                assert export.recover(out) is None              # nothing left to do
+                assert _tree(out) == old_tree, (f, r, r2)       # never a partial export
+                assert not any((out / n).exists() for n in (export.STAGING, export.PREVIOUS, export.JOURNAL))
+                checked += 1
+    assert checked > 100
+
+
+def test_the_reviewers_rollback_interruption(capsys, tmp_path, monkeypatch, exported_twice):
+    """First new-file rename fails; the rollback is interrupted right after G0001.parquet went back."""
+    import errno
+    out, run_b, expected_new = exported_twice
+    old = _tree(out)
+    renames = []
+
+    def scheduled(src, dst):
+        renames.append((Path(src).name, Path(dst).parent.name))
+        moving_new = Path(src).parent.name == export.STAGING
+        restoring = Path(src).parent.name == export.PREVIOUS and Path(dst).parent == out
+        if moving_new and not scheduled.failed:
+            scheduled.failed = True
+            raise OSError(errno.ENOSPC, "No space left on device", str(dst))
+        if restoring and Path(src).name == "G0001.parquet":
+            os.replace(src, dst)
+            raise KeyboardInterrupt                             # stop before export.json comes back
+        return os.replace(src, dst)
+
+    from pathlib import Path
+    scheduled.failed = False
+    monkeypatch.setattr(export, "_rename", scheduled)
+    res = scaf(capsys, "export", "--run", run_b, "--out", out, "--force", expect_ok=False)
+    monkeypatch.undo()
+    assert res["error"]["code"] == "INTERRUPTED"
+    assert (out / "G0001.parquet").exists() and not (out / "export.json").exists()     # mid-rollback
+    assert export.recover(out) == "rolled back"
+    assert _tree(out) == old                                    # G0001.parquet survived the second pass
+    scaf(capsys, "export", "--run", run_b, "--out", out, "--force")
+    assert _comparable(_tree(out)) == _comparable(_tree(expected_new))
+
+
+def test_a_failing_journal_write_leaves_nothing_in_the_way(capsys, monkeypatch, exported_twice):
+    import errno
+    out, run_b, expected_new = exported_twice
+    old = _tree(out)
+
+    def journal_fails(src, dst):
+        if str(dst).endswith(export.JOURNAL):
+            raise OSError(errno.ENOSPC, "No space left on device", str(dst))
+        return os.replace(src, dst)
+
+    monkeypatch.setattr(export, "_rename", journal_fails)                 # the reviewer's case
+    res = scaf(capsys, "export", "--run", run_b, "--out", out, "--force", expect_ok=False)
+    monkeypatch.undo()
+    assert res["error"]["code"] == "IO_ERROR" and _tree(out) == old     # no ..switch.json.tmp-<pid> either
+    scaf(capsys, "export", "--run", run_b, "--out", out, "--force")
+    assert _comparable(_tree(out)) == _comparable(_tree(expected_new))
+
+    # A hard kill between writing a temporary journal and renaming it leaves one behind.
+    (out / f".{export.JOURNAL}.tmp-4242").write_text('{"tool": "scaf", "phase": "ol')
+    scaf(capsys, "export", "--run", run_b, "--out", out, "--force")
+    assert not list(out.glob(".*"))
+    # ... and with a journal in place as well: the journal decides, the temporary goes.
+    (out / f".{export.JOURNAL}.tmp-4243").write_text("{")
+    (out / export.JOURNAL).write_text(json.dumps({"tool": "scaf", "phase": "old", "old": [], "new": []}))
+    assert export.recover(out) == "rolled back" and not list(out.glob(".*"))
+    # Something else with a similar name is not ours.
+    (out / f".{export.JOURNAL}.tmp-4244").mkdir()
+    res = scaf(capsys, "export", "--run", run_b, "--out", out, "--force", expect_ok=False)
+    assert res["error"]["code"] == "OUTPUT_EXISTS" and (out / f".{export.JOURNAL}.tmp-4244").is_dir()
+
+
+def test_atomic_writes_never_leave_their_temporary_file(tmp_path, monkeypatch):
+    import errno
+    real = os.replace
+
+    def failing(src, dst):
+        raise OSError(errno.ENOSPC, "No space left on device", str(dst))
+
+    monkeypatch.setattr(manifest.os, "replace", failing)
+    try:
+        for write in (lambda: manifest.write_json_atomic(tmp_path / "a.json", {"x": 1}),
+                      lambda: manifest.write_bytes_atomic(tmp_path / "b.bin", b"x"),
+                      lambda: manifest.write_parquet_atomic(pa.table({"x": [1]}), tmp_path / "c.parquet"),
+                      lambda: manifest.write_arrow_atomic(pa.table({"x": [1]}), tmp_path / "d.arrow")):
+            with pytest.raises(OSError):
+                write()
+    finally:
+        monkeypatch.setattr(manifest.os, "replace", real)
+    assert list(tmp_path.iterdir()) == []
