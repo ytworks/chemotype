@@ -335,3 +335,22 @@ def test_uint64_row_ids(capsys, tmp_path, monkeypatch):
     assert comparable(tmp_path / "search") == comparable(tmp_path / "scan")
     assert exported(capsys, tmp_path / "search", tmp_path / "xs") == exported(capsys, tmp_path / "scan", tmp_path / "xc")
     assert scaf(capsys, "verify", tmp_path / "search")["failed"] == 0
+
+
+@pytest.mark.parametrize("threshold,rules", [("0.75", "AROM_CH_N_1"), ("0.4", "none"), ("1", "AROM_CH_N_1")])
+def test_gpu_engine_is_bytewise_equal_to_cpu(capsys, built, tmp_path, threshold, rules):
+    from chemotype import kernel_gpu
+    from chemotype.errors import ScafError
+    try:
+        kernel_gpu.CupyBackend()
+    except ScafError:
+        pytest.skip("no CUDA device / CuPy")
+    root, work, _, _, _ = built
+    common = ["--queries", work / "queries", "--index", work / "index", "--threshold", threshold,
+              "--edit-rules", rules]
+    scaf(capsys, "search", *common, "--engine", "cpu", "--workers", 1, "--out", tmp_path / "cpu")
+    gpu = scaf(capsys, "search", *common, "--engine", "gpu", "--out", tmp_path / "gpu")
+    assert gpu["engine"] == "gpu" and gpu["gpu_blocks_on_cpu"] == 0 and gpu["group_scaffold_hits"] > 50
+    for table in RESULT_TABLES:
+        assert (tmp_path / "gpu" / table).read_bytes() == (tmp_path / "cpu" / table).read_bytes(), table
+    assert scaf(capsys, "verify", tmp_path / "gpu")["failed"] == 0

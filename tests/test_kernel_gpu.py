@@ -196,3 +196,49 @@ def test_device_side_group_maximum_keeps_the_winners(data, threshold):
     r, t, c = kernel_gpu.similarity_hits(T, b, R, a, thr, stats=stats, backend=FakeBackend(max_cells=200 * 64),
                                          tile_targets=256, min_tile_targets=256, group=group, rank=rank)
     assert _winners(r, t, c, a, b, group, rank) == want
+
+
+@pytest.mark.parametrize("threshold", ["0.2", "0.5", "0.75"])
+def test_cupy_group_maximum_on_device(data, threshold):
+    backend = _device()
+    if backend is None:
+        pytest.skip("no CUDA device / CuPy")
+    T, b, R, a = data
+    rng = random.Random(4)
+    group = np.array([rng.randrange(20) for _ in range(R.shape[0])])
+    rank = np.array(rng.sample(range(1000), R.shape[0]))
+    thr = Threshold.parse(threshold)
+    want = _winners(*kernel_cpu.similarity_hits(T, b, R, a, thr), a, b, group, rank)
+    r, t, c = kernel_gpu.similarity_hits(T, b, R, a, thr, backend=backend, tile_targets=512,
+                                         group=group, rank=rank)
+    assert _winners(r, t, c, a, b, group, rank) == want
+    # The device filter and its NumPy stand-in keep exactly the same pairs.
+    fake = kernel_gpu.similarity_hits(T, b, R, a, thr, backend=FakeBackend(), tile_targets=512,
+                                      group=group, rank=rank)
+    assert same((r, t, c), fake)
+
+
+def test_cupy_out_of_memory_is_recognized_and_recovered(data):
+    backend = _device()
+    if backend is None:
+        pytest.skip("no CUDA device / CuPy")
+    T, b, R, a = data
+    thr = Threshold.parse("0.5")
+    want = kernel_cpu.similarity_hits(T, b, R, a, thr)
+    pool = backend.cp.get_default_memory_pool()
+    backend.release()
+    seen = []
+    real_is_oom = backend.is_oom
+    backend.is_oom = lambda exc: (seen.append(type(exc).__name__), real_is_oom(exc))[1]
+    pool.set_limit(size=1 << 20)             # 1 MiB: the 3000-row block and its tile do not fit
+    try:
+        stats = {}
+        got = kernel_gpu.similarity_hits(T, b, R, a, thr, stats=stats, backend=backend,
+                                         tile_targets=4096, min_tile_targets=64)
+    finally:
+        pool.set_limit(size=0)
+        backend.is_oom = real_is_oom
+        backend.release()
+    assert same(got, want)
+    assert seen and set(seen) == {"OutOfMemoryError"}     # the device really refused, and was recognized
+    assert stats["gpu_blocks_on_cpu"] == 0                # smaller blocks fitted; no CPU fallback needed

@@ -12,13 +12,14 @@
 ARG VARIANT=cpu
 
 # ---- runtime bases -------------------------------------------------------
+# Both variants start from the same Python image. The GPU variant gets the CUDA
+# runtime, NVRTC and headers from the wheels that CuPy's "ctk" extra installs;
+# the NVIDIA driver libraries are injected by the container runtime (--gpus).
 FROM python:3.12-slim-bookworm AS runtime-cpu
 
-# CUDA 12.8 is the first release that knows Blackwell (RTX 50 / RTX PRO Blackwell) GPUs.
-FROM nvidia/cuda:12.9.1-runtime-ubuntu24.04 AS runtime-gpu
-RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 python3-venv \
- && rm -rf /var/lib/apt/lists/*
+FROM python:3.12-slim-bookworm AS runtime-gpu
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 FROM runtime-${VARIANT} AS runtime-base
 
