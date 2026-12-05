@@ -9,6 +9,7 @@ of rows written.
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -289,6 +290,7 @@ def run_export(run_path, level: str, out, group: str | None = None, fmt: str = "
                         details={"first_groups": all_groups[:10], "groups": len(all_groups)})
     group_ids = [group] if group is not None else all_groups
     out = _prepare_out(out, force)
+    started = time.monotonic()   # counts are fixed at this point; from here on it is expansion
 
     if group is not None:
         counts_table = counts_table.filter(pc.equal(counts_table["group_id"], group))
@@ -317,6 +319,11 @@ def run_export(run_path, level: str, out, group: str | None = None, fmt: str = "
             raise ScafError("INTERNAL", f"wrote {written} rows, expected {result['compound_rows']}")
     result["files"] = files
     result["rows_written"] = sum(f["rows"] for f in files)
+    result["bytes_written"] = sum((out / f["file"]).stat().st_size for f in files)
     manifest.write_json_atomic(out / EXPORT_MANIFEST, {"artifact": "export", **{k: v for k, v in result.items()
                                                                               if k != "group_counts"}})
+    seconds = time.monotonic() - started
+    result["write_s"] = round(seconds, 3)
+    result["rows_per_s"] = round(result["rows_written"] / seconds) if seconds > 0 else None
+    result["bytes_per_s"] = round(result["bytes_written"] / seconds) if seconds > 0 else None
     return result

@@ -17,7 +17,12 @@ ERROR_CODES: dict[str, tuple[int, str]] = {
     "NOT_FOUND": (10, "A path or a group id given on the command line does not exist."),
     "GPU_UNAVAILABLE": (11, "The GPU engine was requested but CuPy or a CUDA device is not usable."),
     "VERIFY_FAILED": (12, "`scaf verify` found at least one failed consistency check."),
+    "IO_ERROR": (13, "The operating system refused a read or write (disk full, permission denied, "
+                     "path not a directory, ...). Nothing was published; fix the cause and rerun the "
+                     "same command to resume."),
     "INTERNAL": (70, "Unexpected failure inside scaf. This is a bug."),
+    "INTERRUPTED": (130, "The run was stopped by Ctrl-C or SIGTERM. Rerun the same command to resume "
+                         "from the finished tasks."),
 }
 
 

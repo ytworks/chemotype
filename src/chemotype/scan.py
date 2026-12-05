@@ -17,6 +17,7 @@ Each worker memoizes the outcome per scaffold key, including "no hit".
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 
 import numpy as np
@@ -196,6 +197,7 @@ def _scan_chunk(payload: dict) -> dict:
     chemistry: chem.Chemistry = _W["chemistry"]
     judge: Judge = _W["judge"]
     cache: dict = _W["cache"]
+    chunk_started = time.monotonic()
     cols = io_tables.read_payload(payload, CATALOG_COLUMNS)
     cid, n, row0 = payload["chunk_id"], payload["n_rows"], payload["row_start"]
     stats = {"unique_keys": 0, "cache_hits": 0, "pairs_scored": 0, "block_keys": 0, "inverted_keys": 0}
@@ -279,7 +281,7 @@ def _scan_chunk(payload: dict) -> dict:
         manifest.write_parquet_atomic(rejected_table(rejected), out / outputs[-1])
     return {"task": f"scan-{name}", "outputs": outputs,
             "result": {"chunk_id": cid, "n_rows": n, **counts, "rejected": rejects, "hit_rows": len(hit_rows),
-                       **stats}}
+                       **stats, "seconds": round(time.monotonic() - chunk_started, 3)}}
 
 
 def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strategy: str = "auto",
@@ -290,6 +292,7 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
     qs = QuerySet.load(queries_path)
     config.require_runtime_chemistry(qs.manifest["chem"], "queries")
     log("plan_start", files=len(specs))
+    t_start = time.monotonic()
     plan = io_tables.plan_inputs(specs, chunk_rows, CATALOG_COLUMNS)
     identity = io_tables.input_identity(plan)
     target_digest = manifest.digest_obj({"chem": qs.manifest["chem"]["digest"],
@@ -317,8 +320,10 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
     done = {cid for task, cid in tasks if ledger.get(task) is not None}
     initargs = (str(qs.path), run_cfg.search_threshold.text, run_cfg.edit_rules, bit_freq, strategy,
                 cache_size, str(out))
+    t_plan = time.monotonic()
     stage = run_staged(out, ledger, "scan", tasks, io_tables.iter_payloads(plan, done), _scan_chunk,
                        workers, _init_scan, initargs, log, FaultCounter())
+    t_scan = time.monotonic()
 
     hit_parts, edit_parts = [], []
     for task, _ in tasks:
@@ -353,7 +358,14 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
     log("published", out=str(out))
     # Load figures depend on worker count and cache state; they are reported, not persisted.
     unique = sum(c["unique_keys"] for c in results)
+    worker_seconds = sum(c.get("seconds", 0.0) for c in results)
+    timings = {"plan_s": round(t_plan - t_start, 3), "scan_s": round(t_scan - t_plan, 3),
+               "write_s": round(time.monotonic() - t_scan, 3)}
+    fresh = not stage["reused"]
     load = {
+        "timings": timings,
+        "rows_per_s": round(plan["n_rows"] / timings["scan_s"]) if fresh and timings["scan_s"] else None,
+        "rows_per_s_per_worker": round(plan["n_rows"] / worker_seconds) if worker_seconds else None,
         "scaffold_lookups": unique,
         "cache_hit_rate": round(sum(c["cache_hits"] for c in results) / unique, 4) if unique else 0.0,
         "pairs_scored": sum(c["pairs_scored"] for c in results),

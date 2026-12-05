@@ -86,6 +86,12 @@ def _run_pool(payloads, func, on_result, workers, context, limit, initializer, i
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     on_result(future.result())
+        except KeyboardInterrupt:
+            # Tasks publish their files by atomic rename, so stopping the workers mid-task
+            # leaves nothing half-written; the ledger makes the rerun resume.
+            for process in list(getattr(pool, "_processes", {}).values()):
+                process.terminate()
+            raise
         except BrokenProcessPool as exc:
             raise ScafError(
                 "INTERNAL", "a worker process died (out of memory?)",

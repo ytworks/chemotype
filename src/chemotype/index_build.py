@@ -15,6 +15,7 @@ The manifest is published once, after the counts of both stages reconcile.
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 
 import numpy as np
@@ -94,6 +95,7 @@ def _build_chunk(payload: dict) -> dict:
         "source_id": pa.array(cols["source_id"], pa.string()),
         "vendor_id": pa.array(cols["vendor_id"], pa.string()),
         "original_smiles": pa.array(cols["smiles"], pa.string()),
+        "chunk_id": pa.array(np.full(n, cid, dtype=np.uint32)),
         "input_file": pa.array(np.full(n, payload["file"], dtype=np.uint16)),
         "input_row": pa.array(np.arange(payload["start_row"] + 1, payload["start_row"] + n + 1, dtype=np.uint64)),
     }), out / outputs[0])
@@ -238,6 +240,13 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
     if chunk_rows is None:
         chunk_rows = io_tables.resolve_chunk_rows(None, specs, workers, out, "build")
     log("plan_start", files=len(specs), chunk_rows=chunk_rows)
+    clock = [time.monotonic()]
+
+    def lap() -> float:
+        now = time.monotonic()
+        seconds, clock[0] = now - clock[0], now
+        return round(seconds, 3)
+
     plan = io_tables.plan_inputs(specs, chunk_rows, CATALOG_COLUMNS)
     n_rows = plan["n_rows"]
     row_dtype = "<u4" if n_rows <= UINT32_ROWS else "<u8"   # fixed before any task starts
@@ -252,16 +261,20 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
     initargs = (str(out), cfg.fingerprint, row_dtype, chunk_ids)
     log("plan_done", rows=n_rows, chunks=len(chunk_ids), resumed=resumed)
 
+    timings = {"plan_s": lap()}
     chunk_tasks = [(chunk_name(cid), cid) for cid in chunk_ids]
     done = {cid for task, cid in chunk_tasks if ledger.get(task) is not None}
     stage1 = run_staged(out, ledger, "chunk", chunk_tasks, io_tables.iter_payloads(plan, done),
                         _build_chunk, workers, _init_worker, initargs, log, faults)
+    timings["normalize_s"] = lap()
+    spill_bytes = sum(f.stat().st_size for f in (out / "spill").glob("*.arrow"))
 
     shard_tasks = [(f"shard-{keys.shard_name(s)}", s) for s in range(keys.N_SHARDS)]
     todo = [s for task, s in shard_tasks if ledger.get(task) is None]
     stage2 = run_staged(out, ledger, "shard", shard_tasks, todo, _build_shard, workers,
                         _init_worker, initargs, log, faults)
 
+    timings["index_s"] = lap()
     chunks = [stage1["results"][task] for task, _ in chunk_tasks]
     shards = [stage2["results"][task] for task, _ in shard_tasks]
     rejected_by_reason = {reason: sum(c["rejected"][reason] for c in chunks) for reason in chem.REJECT_REASONS}
@@ -307,6 +320,10 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
         "counts": counts,
     })
     log("published", out=str(out))
+    timings["publish_s"] = lap()
+    fresh = not stage1["reused"]
     return {"out": str(out), "index_digest": digest, "chem_digest": cfg.digest, "resumed": resumed,
             "tasks_reused": stage1["reused"] + stage2["reused"], "chunk_rows": chunk_rows,
-            "nonempty_shards": len(shard_files), **counts}
+            "nonempty_shards": len(shard_files), **counts, "timings": timings,
+            "rows_per_s": round(n_rows / timings["normalize_s"]) if fresh and timings["normalize_s"] else None,
+            "temp_disk_high_water_bytes": spill_bytes}

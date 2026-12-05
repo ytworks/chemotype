@@ -30,9 +30,13 @@ FROM runtime-${VARIANT} AS runtime-base
 FROM runtime-base AS build
 ARG VARIANT
 WORKDIR /src
+# The compiler is only needed here, for the native CPU kernel (src/chemotype/_ckernel.c).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
 RUN python3 -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml setup.py README.md LICENSE ./
 COPY src ./src
 RUN if [ "$VARIANT" = "gpu" ]; then pip install ".[gpu]"; else pip install .; fi
 

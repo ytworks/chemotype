@@ -12,6 +12,7 @@ maximum is still reported.
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 
 import numpy as np
@@ -266,8 +267,10 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
     todo = [s for task, s in tasks if ledger.get(task) is None]
     initargs = (str(index.path), str(qs.path), run_cfg.search_threshold.text, run_cfg.edit_rules,
                 engine, str(out))
+    started = time.monotonic()
     stage = run_staged(out, ledger, "search", tasks, todo, _search_shard, workers, _init_search,
                        initargs, log, FaultCounter())
+    score_s = time.monotonic() - started
 
     hit_parts, edit_parts = [], []
     for task, _ in tasks:
@@ -292,6 +295,10 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
     })
     shutil.rmtree(out / "_parts", ignore_errors=True)
     log("published", out=str(out))
+    timings = {"score_s": round(score_s, 3), "write_s": round(time.monotonic() - started - score_s, 3)}
+    fresh = not stage["reused"]
     return {"out": str(out), "run_id": run_id, "mode": "search", "engine": engine, "resumed": resumed,
-            "tasks_reused": stage["reused"], "search_threshold": run_cfg.search_threshold.text,
-            "edit_rules": list(run_cfg.edit_rules), **work, **counts}
+            "tasks_reused": stage["reused"], "workers": workers,
+            "search_threshold": run_cfg.search_threshold.text,
+            "edit_rules": list(run_cfg.edit_rules), **work, **counts, "timings": timings,
+            "pairs_per_s": round(work["pairs_possible"] / score_s) if fresh and score_s > 0 else None}

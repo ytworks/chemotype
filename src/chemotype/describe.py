@@ -50,6 +50,7 @@ TABLES = {
             "row_id": "uint64, 0-based, assigned in catalog.json file order then row order",
             "source_id": "string", "vendor_id": "string, may repeat",
             "original_smiles": "string, exactly as given",
+            "chunk_id": "uint32, input chunk this row was read in (see manifest.chunks)",
             "input_file": "uint16, index into manifest.inputs",
             "input_row": "uint64, 1-based data row within that file",
         },

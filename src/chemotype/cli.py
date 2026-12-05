@@ -15,9 +15,13 @@ Contract (also returned by `scaf describe`):
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
+import resource
+import signal
 import sys
+import threading
 import time
 import traceback
 
@@ -312,10 +316,43 @@ def _emit(result: dict, pretty: bool) -> None:
     sys.stdout.flush()
 
 
+def _peak_rss_mb() -> dict:
+    """Peak resident memory of this process and of its largest finished worker."""
+    scale = 1024 if sys.platform != "darwin" else 1024 * 1024   # ru_maxrss: KiB on Linux, bytes on macOS
+    return {"main": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / scale, 1),
+            "largest_worker": round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / scale, 1)}
+
+
+def _io_error(exc: OSError) -> ScafError:
+    name = errno.errorcode.get(exc.errno, "") if exc.errno else ""
+    hints = {
+        "ENOSPC": "The disk is full. Free space and rerun the same command; it resumes from the finished tasks.",
+        "EDQUOT": "The disk quota is exhausted. Free space and rerun the same command to resume.",
+        "EACCES": "Permission denied. With Docker, run with --user \"$(id -u):$(id -g)\" so the mounted "
+                  "directory is writable, or fix the permissions; then rerun.",
+        "EROFS": "The file system is read-only. Choose a writable --out.",
+        "ENOTDIR": "A component of the path is a file, not a directory. Choose another path.",
+        "EMFILE": "Too many open files. Raise the limit (ulimit -n) or lower --workers, then rerun.",
+    }
+    details = {"errno": name or exc.errno}
+    if exc.filename:
+        details["path"] = str(exc.filename)
+    return ScafError("IO_ERROR", f"{type(exc).__name__}: {exc}",
+                     hint=hints.get(name, "Fix the cause and rerun the same command; unfinished work is resumed."),
+                     details=details)
+
+
+def _on_sigterm(signum, frame):
+    raise KeyboardInterrupt
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     pretty = "--pretty" in argv
     command = None
+    previous_handler = None
+    if threading.current_thread() is threading.main_thread():
+        previous_handler = signal.signal(signal.SIGTERM, _on_sigterm)   # `docker stop` == Ctrl-C
     try:
         args = build_parser().parse_args(argv)
         command = args.command
@@ -327,22 +364,29 @@ def main(argv=None) -> int:
         started = time.monotonic()
         result = _HANDLERS[command](args, log)
         _emit({"ok": True, "command": command, **result,
-               "elapsed_s": round(time.monotonic() - started, 3)}, pretty)
+               "elapsed_s": round(time.monotonic() - started, 3), "peak_rss_mb": _peak_rss_mb()}, pretty)
         return 0
     except ScafError as err:
         _emit({"ok": False, "command": command, "error": err.to_json()}, pretty)
         return err.exit_status
     except KeyboardInterrupt:
-        _emit({"ok": False, "command": command,
-               "error": {"code": "INTERNAL", "message": "interrupted",
-                         "hint": "Rerun the same command to resume from the finished tasks."}}, pretty)
-        return 130
+        err = ScafError("INTERRUPTED", "interrupted by signal",
+                        hint="Rerun the same command to resume from the finished tasks.")
+        _emit({"ok": False, "command": command, "error": err.to_json()}, pretty)
+        return err.exit_status
+    except OSError as exc:
+        err = _io_error(exc)
+        _emit({"ok": False, "command": command, "error": err.to_json()}, pretty)
+        return err.exit_status
     except Exception as exc:  # anything unexpected is a bug; keep stdout parseable
         traceback.print_exc(file=sys.stderr)
         _emit({"ok": False, "command": command,
                "error": {"code": "INTERNAL", "message": f"{type(exc).__name__}: {exc}",
                          "hint": "Unexpected failure; the traceback is on stderr."}}, pretty)
         return ERROR_CODES["INTERNAL"][0]
+    finally:
+        if previous_handler is not None:
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
 if __name__ == "__main__":
