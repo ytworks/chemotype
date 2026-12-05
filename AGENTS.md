@@ -16,10 +16,15 @@ when one is usable).
   silences it. Global options go *before* the command name.
 - **Exit status**: `0` success, otherwise fixed per error code (table below).
 - **Nothing is interactive.** Existing output is never overwritten unless you pass `--force`.
-  `--force` deletes a directory only if it identifies itself as scaf's *and* contains nothing
-  scaf did not create, at any depth; a stray file anywhere inside an output directory makes
-  it refuse (`OUTPUT_EXISTS`, with the paths in `error.details.foreign_entries`). A failed
-  `export --force` leaves the previous export untouched.
+  `--force` deletes a directory only if it identifies itself as scaf's *and* everything in
+  it, at any depth, is what the command that made it writes there; a stray or copied file
+  anywhere inside makes it refuse (`OUTPUT_EXISTS`, with the paths in
+  `error.details.foreign_entries`). `export --force` swaps the new export in through a
+  journal: if it fails or is interrupted at any point, the previous export stays (or is
+  restored by the next export into the same directory).
+- **Versions do not mix.** Artifacts and interrupted runs record their on-disk format. A
+  directory written by another scaf version is refused (`INDEX_CORRUPT` when published,
+  `OUTPUT_EXISTS` when interrupted); recreate it with `--force`.
 - **Inputs are snapshots.** Do not modify an input file while a command is reading it: the
   command stops with `CHECKSUM_CHANGED` and publishes nothing. Restore the file and rerun the
   same command; it resumes from the chunks that were verified.

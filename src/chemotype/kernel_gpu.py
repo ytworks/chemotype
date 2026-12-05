@@ -251,8 +251,14 @@ class CupyBackend:
         self.cp.get_default_memory_pool().free_all_blocks()
 
     def pool_bytes(self) -> int:
-        """Device memory currently held by this process's pool (grows to the peak in use)."""
-        return int(self.cp.get_default_memory_pool().total_bytes())
+        """Device memory this process's pool holds on *this backend's* device.
+
+        CuPy's default pool keeps one pool per device and answers for the current
+        device, so the device is made current for the question; a process that has
+        used two devices would otherwise report the other one's memory.
+        """
+        with self.cp.cuda.Device(self.device):
+            return int(self.cp.get_default_memory_pool().total_bytes())
 
 
 _backend: CupyBackend | None = None

@@ -84,15 +84,140 @@ def _write_single(table: pa.Table, path: Path, fmt: str) -> None:
 _EXPORT_FILE = re.compile(r"^(groups|scaffolds|G\d+(\.part-\d{5})?)\.(parquet|tsv)$")
 
 
+# Replacing an export happens in steps that can each fail (a full disk, a signal, a
+# crash). They are arranged so that the directory can always be brought back to either
+# the previous export or the complete new one:
+#
+#   1. The new export, including its export.json, is written into STAGING.
+#   2. A journal lists the old and the new file names (phase "old").
+#   3. The old files are moved into PREVIOUS.          (journal phase becomes "new")
+#   4. The new files are moved out of STAGING into place, export.json last.
+#   5. The journal is deleted: this is the commit point. STAGING and PREVIOUS go.
+#
+# On a failure before the commit the switch is rolled back at once: new files leave,
+# old files return. If even that fails, or the process dies, the next export into the
+# directory finds the journal and does the same before it starts. After the commit
+# only leftovers can remain, and they are removed. Renames stay within one directory
+# tree, so they need no space for data.
 STAGING = ".scaf-export-staging"
+PREVIOUS = ".scaf-export-previous"
+JOURNAL = ".scaf-export-switch.json"
+_TMP_EXPORT = re.compile(r"^\.(?P<base>.+)\.tmp(-\d+)?$")
+_rename = os.replace                     # the one renaming primitive (tests inject failures here)
 
 
-def _check_out(out, force: bool) -> tuple[Path, list[Path]]:
+def _own_name(name: str) -> bool:
+    return bool(_EXPORT_FILE.match(name)) or name == EXPORT_MANIFEST
+
+
+def _own_entry(path: Path, allow_tmp: bool) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    if _own_name(path.name):
+        return True
+    match = _TMP_EXPORT.match(path.name)        # what _Sink and the atomic JSON writer leave behind
+    return allow_tmp and bool(match) and _own_name(match.group("base"))
+
+
+def _check_own_dir(path: Path, allow_tmp: bool) -> None:
+    if path.is_symlink() or not path.is_dir() or any(not _own_entry(e, allow_tmp) for e in path.iterdir()):
+        raise ScafError("OUTPUT_EXISTS", f"{path} is not a leftover of a scaf export",
+                        hint="Remove it yourself, or choose another --out.")
+
+
+def _read_journal(out: Path) -> dict:
+    try:
+        journal = manifest.read_json(out / JOURNAL)
+    except (OSError, ValueError):
+        journal = None
+    ok = isinstance(journal, dict) and journal.get("tool") == manifest.TOOL and journal.get("phase") in ("old", "new")
+    if ok:
+        names = journal.get("old", []) + journal.get("new", [])
+        ok = all(isinstance(n, str) and _own_name(n) for n in names)
+    if not ok:
+        raise ScafError("OUTPUT_EXISTS", f"{out / JOURNAL} is not a scaf export journal",
+                        hint="Remove it yourself, or choose another --out.")
+    return journal
+
+
+def _rollback(out: Path, journal: dict) -> None:
+    """Undo an unfinished switch: the directory holds the previous export again."""
+    previous = out / PREVIOUS
+    if journal["phase"] == "new":
+        for name in journal["new"]:          # every old file is in PREVIOUS: these are new ones
+            target = out / name
+            if target.is_file() and not target.is_symlink():
+                target.unlink()
+    if previous.is_dir():
+        for entry in sorted(previous.iterdir(), key=lambda e: e.name):
+            _rename(entry, out / entry.name)
+        previous.rmdir()
+    (out / JOURNAL).unlink()                 # back to the previous export: done
+    shutil.rmtree(out / STAGING, ignore_errors=True)
+
+
+def recover(out) -> str | None:
+    """Bring a directory left by an interrupted export back to a consistent state.
+
+    Returns what was done ("rolled back", "cleaned up") or None. Only touches what it
+    can prove is scaf's; anything else ends in OUTPUT_EXISTS.
+    """
+    out = Path(out)
+    if not out.is_dir():
+        return None
+    journal_path, staging, previous = out / JOURNAL, out / STAGING, out / PREVIOUS
+    if journal_path.exists() or journal_path.is_symlink():
+        if journal_path.is_symlink() or not journal_path.is_file():
+            raise ScafError("OUTPUT_EXISTS", f"{journal_path} is not a scaf export journal")
+        journal = _read_journal(out)
+        for path in (staging, previous):
+            if path.exists() or path.is_symlink():
+                _check_own_dir(path, allow_tmp=path == staging)
+        _rollback(out, journal)
+        return "rolled back"
+    done = None
+    for path in (staging, previous):
+        if path.exists() or path.is_symlink():
+            _check_own_dir(path, allow_tmp=path == staging)
+            shutil.rmtree(path)              # an aborted staging, or what a committed switch left
+            done = "cleaned up"
+    return done
+
+
+def _switch(out: Path, old: list[str], new: list[str]) -> None:
+    """Replace the export files ``old`` with the staged files ``new`` (see above)."""
+    journal = {"tool": manifest.TOOL, "phase": "old", "old": old, "new": new}
+    manifest.write_json_atomic(out / JOURNAL, journal)
+    try:
+        previous = out / PREVIOUS
+        previous.mkdir()
+        for name in old:
+            if (out / name).is_file():
+                _rename(out / name, previous / name)
+        journal["phase"] = "new"
+        manifest.write_json_atomic(out / JOURNAL, journal)
+        for name in new:                     # export.json is last in the list
+            _rename(out / STAGING / name, out / name)
+    except BaseException as exc:
+        try:
+            _rollback(out, _read_journal(out))
+        except Exception as again:
+            raise ScafError(
+                "IO_ERROR", f"replacing the export in {out} failed ({type(exc).__name__}: {exc}), and so did "
+                            f"restoring the previous one ({type(again).__name__}: {again})",
+                hint="Nothing is lost: run the same export again once the cause is fixed; it first restores "
+                     "the previous export, then writes the new one.") from exc
+        raise
+    (out / JOURNAL).unlink()                 # commit
+    shutil.rmtree(out / PREVIOUS, ignore_errors=True)
+    shutil.rmtree(out / STAGING, ignore_errors=True)
+
+
+def _check_out(out, force: bool) -> tuple[Path, list[str]]:
     """Validate the output directory without changing it.
 
-    Returns (directory, files of a previous export to remove once the new one is
-    complete). Nothing is deleted here: an export that fails - unreadable run
-    tables, a wrong index, a full disk - must leave the previous export as it was.
+    Returns (directory, names of a previous export's files that the new export will
+    replace). Must run after :func:`recover`.
     """
     out = Path(out)
     if out.exists() and not out.is_dir():
@@ -100,15 +225,7 @@ def _check_out(out, force: bool) -> tuple[Path, list[Path]]:
                         hint="--out is a directory; the files are created inside it.")
     if not out.is_dir():
         return out, []
-    entries = [e for e in out.iterdir()]
-    staging = out / STAGING
-    if staging in entries:
-        # Left behind by an export that was killed. Ours only if it looks like one.
-        if staging.is_symlink() or not staging.is_dir() or any(
-                not _EXPORT_FILE.match(e.name) or not e.is_file() or e.is_symlink() for e in staging.iterdir()):
-            raise ScafError("OUTPUT_EXISTS", f"{staging} is not a leftover of a scaf export",
-                            hint="Remove it, or choose another --out.")
-        entries.remove(staging)
+    entries = list(out.iterdir())
     if not entries:
         return out, []
     if not force:
@@ -133,7 +250,7 @@ def _check_out(out, force: bool) -> tuple[Path, list[Path]]:
                         "previous export did not create; refusing to replace it",
                         hint="Move those files away, or choose another --out.",
                         details={"foreign_entries": foreign[:20]})
-    return out, [out / name for name in sorted(mine)]
+    return out, sorted(name for name in mine if (out / name).exists())
 
 
 def _windows(member_counts: list[int], budget: int):
@@ -438,6 +555,9 @@ def run_export(run_path, level: str, out, group: str | None = None, fmt: str = "
                         hint="Group ids look like G0001; list them with `scaf export --level groups`.",
                         details={"first_groups": all_groups[:10], "groups": len(all_groups)})
     group_ids = [group] if group is not None else all_groups
+    recovered = recover(out)                 # an earlier export that was interrupted
+    if recovered:
+        log("export_recovered", out=str(out), action=recovered)
     out, previous = _check_out(out, force)
 
     # The hit table is only opened for --level scaffolds/compounds (counts never cost in
@@ -463,8 +583,7 @@ def run_export(run_path, level: str, out, group: str | None = None, fmt: str = "
     # Everything is written into a staging directory. The previous export, if any, is
     # replaced only after the new one is complete, so a failure leaves it untouched.
     out.mkdir(parents=True, exist_ok=True)
-    stage = out / STAGING
-    shutil.rmtree(stage, ignore_errors=True)
+    stage = out / STAGING                    # recover() has removed any earlier one
     stage.mkdir()
     try:
         if level == "groups":
@@ -487,18 +606,13 @@ def run_export(run_path, level: str, out, group: str | None = None, fmt: str = "
         result["files"] = files
         result["rows_written"] = sum(f["rows"] for f in files)
         result["bytes_written"] = sum((stage / f["file"]).stat().st_size for f in files)
+        manifest.write_json_atomic(stage / EXPORT_MANIFEST, {"tool": manifest.TOOL, "artifact": "export",
+                                                             **{k: v for k, v in result.items()
+                                                                if k != "group_counts"}})
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
-    for old in previous:
-        if old.is_file():
-            old.unlink()
-    for f in files:
-        os.replace(stage / f["file"], out / f["file"])
-    stage.rmdir()
-    manifest.write_json_atomic(out / EXPORT_MANIFEST, {"tool": manifest.TOOL, "artifact": "export",
-                                                       **{k: v for k, v in result.items()
-                                                          if k != "group_counts"}})
+    _switch(out, previous, [f["file"] for f in files] + [EXPORT_MANIFEST])
     seconds = time.monotonic() - started
     result["write_s"] = round(seconds, 3)
     result["rows_per_s"] = round(result["rows_written"] / seconds) if seconds > 0 else None

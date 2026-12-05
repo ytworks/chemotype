@@ -7,7 +7,10 @@ count and chunk boundaries:
 
 * plain TSV   -> chunks are byte ranges that end on a line boundary
 * Parquet     -> chunks are row ranges inside a row group (a large row group is
-                 split, so it is processed in parallel like any other input)
+                 split, so it is processed in parallel like any other input). The
+                 parent reads each row group once, in batches of one chunk, and
+                 hands the verified values to the workers; no process ever decodes
+                 a whole row group, and none decodes the same rows twice
 * gzip TSV    -> chunks are row ranges of the decompressed stream; a resumed
                  run has to re-read such a file from its beginning
 
@@ -17,6 +20,9 @@ chunk whose content no longer matches *before* it writes anything. So a task is
 only ever recorded as finished for verified input, a file that is replaced while it
 is being processed cannot leak into the result under the old checksum, and after
 the original file is restored the run resumes from verified work only.
+
+Parquet values reach the workers from the parent (like gzip lines), so the plan's
+chunk checksums are compared there, before any output exists.
 
 The file checksum and the chunk checksums must describe one and the same version
 of the file. Plain TSV is hashed in a single pass. gzip and Parquet need a second
@@ -178,12 +184,40 @@ def _strings_digest(arrays: dict[str, pa.Array]) -> str:
     return h.hexdigest()
 
 
-def _read_row_group(path: str, row_group: int, names: list[str]) -> dict[str, pa.Array]:
-    return _row_group_strings(pq.ParquetFile(path).read_row_group(row_group, columns=sorted(set(names))), names)
+def _compact(array: pa.Array) -> pa.Array:
+    """A copy that owns only its own rows (a slice would carry, and pickle, its parent's buffers)."""
+    return pa.concat_arrays([array])
 
 
-def _slice_arrays(arrays: dict[str, pa.Array], offset: int, length: int) -> dict[str, pa.Array]:
-    return {name: array.slice(offset, length) for name, array in arrays.items()}
+def iter_row_group_chunks(path: str, row_group: int, names: list[str], chunk_rows: int):
+    """Decode one row group once, ``chunk_rows`` rows at a time.
+
+    Yields ``(offset, {column: large_string array})`` with exactly ``chunk_rows`` rows
+    per chunk except the last. Memory is about one chunk, whatever the row group size.
+    """
+    names = sorted(set(names))
+    pending: list[dict[str, pa.Array]] = []
+    have = offset = 0
+
+    def take(rows: int) -> dict[str, pa.Array]:
+        nonlocal pending, have
+        merged = {name: pa.concat_arrays([part[name] for part in pending]) for name in names}
+        out = {name: _compact(array.slice(0, rows)) for name, array in merged.items()}
+        rest = {name: array.slice(rows) for name, array in merged.items()}
+        have -= rows
+        pending = [rest] if have else []
+        return out
+
+    pf = pq.ParquetFile(path)
+    for batch in pf.iter_batches(batch_size=chunk_rows, row_groups=[row_group], columns=names,
+                                 use_threads=False):
+        pending.append(_row_group_strings(pa.Table.from_batches([batch]), names))
+        have += batch.num_rows
+        while have >= chunk_rows:
+            yield offset, take(chunk_rows)
+            offset += chunk_rows
+    if have:
+        yield offset, take(have)
 
 
 def _plan_parquet(spec: FileSpec, chunk_rows: int, required: list[str]) -> dict:
@@ -196,26 +230,28 @@ def _plan_parquet(spec: FileSpec, chunk_rows: int, required: list[str]) -> dict:
 
         def digests(item):
             rg, rows = item
-            arrays = _read_row_group(spec.path, rg, names)
-            return [(offset, min(chunk_rows, rows - offset),
-                     _strings_digest(_slice_arrays(arrays, offset, min(chunk_rows, rows - offset))))
-                    for offset in range(0, rows, chunk_rows)]
+            parts = [(offset, len(next(iter(arrays.values()))), _strings_digest(arrays))
+                     for offset, arrays in iter_row_group_chunks(spec.path, rg, names, chunk_rows)]
+            if sum(length for _, length, _ in parts) != rows:
+                raise _changed(spec.name)
+            return parts
 
         with ThreadPoolExecutor(8) as pool:        # decoding releases the GIL
-            per_group = list(pool.map(digests, groups))
+            per_group = list(pool.map(digests, [g for g in groups if g[1]]))
     except ScafError:
         raise
     except Exception as exc:
         raise ScafError("INPUT_INVALID", f"{spec.name} is not a readable Parquet file: {exc}") from exc
     chunks, start = [], 0
-    for (rg, rows), parts in zip(groups, per_group):
-        for offset, length, digest in parts:
+    parts_of = dict(zip([rg for rg, rows in groups if rows], per_group))
+    for rg, rows in groups:
+        for offset, length, digest in parts_of.get(rg, []):
             chunks.append({"start_row": start + offset, "n_rows": length, "row_group": rg,
                            "row_offset": offset, "sha256": digest})
         start += rows
     _same_version(spec, before)
     return {"bytes": before[1], "sha256": before[0], "n_rows": start, "columns": columns,
-            "mode": "row_group", "chunks": chunks}
+            "mode": "parquet", "chunks": chunks}
 
 
 def plan_inputs(specs: list[FileSpec], chunk_rows: int, required: list[str]) -> dict:
@@ -273,8 +309,9 @@ def _changed(name: str) -> ScafError:
 def iter_payloads(plan: dict, skip: set[int] = frozenset()):
     """Yield one self-contained work item per chunk that is not in ``skip``.
 
-    Range and row-group chunks only carry coordinates; the worker reads the
-    bytes. Stream (gzip) chunks carry their decompressed lines.
+    Range (plain TSV) chunks only carry coordinates; the worker reads the bytes.
+    Stream (gzip) chunks carry their decompressed lines, Parquet chunks their
+    values: the file is read here once, front to back, one chunk at a time.
     """
     for file in plan["files"]:
         chunks = plan["chunks"][file["first_chunk"]:file["first_chunk"] + file["n_chunks"]]
@@ -283,9 +320,40 @@ def iter_payloads(plan: dict, skip: set[int] = frozenset()):
             continue
         base = {"path": file["abs_path"], "name": file["path"], "mode": file["mode"],
                 "columns": file["columns"], "constants": file["constants"]}
-        if file["mode"] != "stream":
+        if file["mode"] == "range":
             for chunk in todo:
                 yield {**base, **chunk}
+            continue
+        if file["mode"] == "parquet":
+            names = sorted(set(file["columns"].values()))
+            by_group: dict[int, list[dict]] = {}
+            for chunk in chunks:
+                by_group.setdefault(chunk["row_group"], []).append(chunk)
+            for rg, group_chunks in by_group.items():
+                if all(c["chunk_id"] in skip for c in group_chunks):
+                    continue                          # resume: a finished row group is not decoded
+                pieces = iter_row_group_chunks(file["abs_path"], rg, names,
+                                               max(c["n_rows"] for c in group_chunks))
+
+                def next_piece():
+                    try:
+                        return next(pieces)
+                    except StopIteration:
+                        return None
+                    except ScafError:
+                        raise
+                    except Exception:
+                        raise _changed(file["path"]) from None
+
+                for chunk in group_chunks:            # one chunk in memory at a time
+                    piece = next_piece()
+                    if piece is None or piece[0] != chunk["row_offset"] or \
+                            len(next(iter(piece[1].values()))) != chunk["n_rows"]:
+                        raise _changed(file["path"])
+                    if chunk["chunk_id"] not in skip:
+                        yield {**base, **chunk, "arrays": piece[1]}
+                if next_piece() is not None:
+                    raise _changed(file["path"])
             continue
         with gzip.open(file["abs_path"], "rb") as f:
             f.readline()
@@ -309,16 +377,9 @@ def read_payload(payload: dict, logical: list[str]) -> dict[str, list]:
         if name in logical:
             out[name] = [value] * n
     wanted = [name for name in logical if name not in out]
-    if payload["mode"] == "row_group":
+    if payload["mode"] == "parquet":
         # Every mapped column takes part in the checksum, whatever subset is wanted here.
-        names = sorted(set(payload["columns"].values()))
-        try:
-            arrays = _slice_arrays(_read_row_group(payload["path"], payload["row_group"], names),
-                                   payload["row_offset"], n)
-        except ScafError:
-            raise
-        except Exception:
-            raise _changed(payload["name"]) from None
+        arrays = payload["arrays"]
         if _strings_digest(arrays) != payload["sha256"] or any(len(a) != n for a in arrays.values()):
             raise _changed(payload["name"])      # not the values the plan (and the manifest) describe
         for name in wanted:

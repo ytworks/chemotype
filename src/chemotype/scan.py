@@ -283,7 +283,8 @@ def _scan_chunk(payload: dict) -> dict:
         outputs.append(f"rejected/{name}.parquet")
         manifest.write_parquet_atomic(rejected_table(rejected), out / outputs[-1])
     return {"task": f"scan-{name}", "outputs": outputs,
-            "result": {"chunk_id": cid, "n_rows": n, **counts, "rejected": rejects, "hit_rows": len(hit_rows),
+            "result": {"chunk_id": cid, "n_rows": n, "input_sha256": payload["sha256"], **counts,
+                       "rejected": rejects, "hit_rows": len(hit_rows),
                        **stats, "seconds": round(time.monotonic() - chunk_started, 3)}}
 
 
@@ -322,6 +323,9 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
         edit_rules=list(run_cfg.edit_rules), edited_keys=len(edit_table), strategy=strategy, resumed=resumed)
 
     tasks = [(f"scan-{chunk_name(c['chunk_id'])}", c["chunk_id"]) for c in plan["chunks"]]
+    dropped = ledger.keep_verified({f"scan-{chunk_name(c['chunk_id'])}": c["sha256"] for c in plan["chunks"]})
+    if dropped:
+        log("tasks_recomputed", tasks=dropped[:20], count=len(dropped), reason="input not verified")
     done = {cid for task, cid in tasks if ledger.get(task) is not None}
     initargs = (str(qs.path), run_cfg.search_threshold.text, run_cfg.edit_rules, bit_freq, strategy,
                 cache_size, str(out))

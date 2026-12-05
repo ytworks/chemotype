@@ -184,15 +184,22 @@ def describe(commands: list[dict]) -> dict:
             "exit_status": "0 on success, otherwise the status of the error code",
             "interaction": "none; nothing is overwritten without --force",
             "force": "--force deletes an output directory only if it identifies itself as scaf's (manifest or "
-                     "state file carrying tool = scaf) and holds nothing scaf did not create, at any depth "
-                     "(error.details.foreign_entries lists what is in the way); otherwise OUTPUT_EXISTS. "
-                     "An export is written to a staging directory and replaces the previous one, file by "
-                     "file from its own record, only after it is complete.",
+                     "state file carrying tool = scaf) and everything in it, at any depth, is what the "
+                     "command that made it writes there: a published artifact exactly what its manifest "
+                     "lists, an unpublished one also scaf's own temporary files. Otherwise OUTPUT_EXISTS "
+                     "(error.details.foreign_entries lists what is in the way).",
+            "export_replacement": "an export is written completely into .scaf-export-staging, then swapped in "
+                                  "with a journal (.scaf-export-switch.json); a failure or interruption at any "
+                                  "point leaves the previous export, or is rolled back to it by the next "
+                                  "export into the same directory",
             "inputs_are_snapshots": "every chunk is checked against a SHA-256 taken when the run was planned "
-                                    "(bytes of a TSV chunk, decoded values of a Parquet row group) before "
-                                    "anything is written for it; a file that changes during planning or "
-                                    "mid-run ends in CHECKSUM_CHANGED, and after restoring it the same "
-                                    "command resumes from verified chunks only",
+                                    "(bytes of a TSV chunk, values of a Parquet chunk) before anything is "
+                                    "written for it; a file that changes during planning or mid-run ends in "
+                                    "CHECKSUM_CHANGED, and after restoring it the same command resumes from "
+                                    "verified chunks only",
+            "format_version": "artifacts, interrupted runs and their task records carry the on-disk format; "
+                              "work of another format is never reused (published: INDEX_CORRUPT, interrupted: "
+                              "OUTPUT_EXISTS; --force starts over)",
             "identity": "index_digest and run_id cover file contents plus the catalog definition (column "
                         "mapping, per-file constants) and the chemistry settings",
             "resume": "rerunning an interrupted build/search/scan with identical inputs and settings "

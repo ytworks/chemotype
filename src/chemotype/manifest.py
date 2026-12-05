@@ -29,28 +29,41 @@ TASKS = "_tasks"
 TOOL = "scaf"                       # written into every manifest and state file
 ARTIFACTS = ("queries", "index", "run")
 COMMANDS_WITH_STATE = ("cluster", "build", "search", "scan")
-# Everything scaf itself puts into an output directory: names at the top level, and for
-# each subdirectory the exact form of the files inside. --force refuses to delete a
-# directory in which it finds anything else, at any depth.
-OWN_FILES = frozenset({
-    MANIFEST, STATE,
-    "query_members.parquet", "query_scaffolds.parquet", "query_edits.parquet", "rejected.parquet",
-    "group_hits.parquet", "edit_evidence.parquet", "group_counts.parquet", "hit_index.arrow",
-})
-_CHUNK_PARQUET = re.compile(r"^chunk-\d{6}\.parquet$")
-OWN_DIRS = {
-    TASKS: re.compile(r"^(chunk-\d{6}|shard-[0-9a-f]{2}|search-[0-9a-f]{2}|scan-chunk-\d{6})\.json$"),
-    "_parts": re.compile(r"^(chunk-\d{6}|[0-9a-f]{2})\.(hits|edits)\.parquet$"),
-    "spill": re.compile(r"^chunk-\d{6}\.arrow$"),
-    "catalog_rows": _CHUNK_PARQUET,
-    "rejected": _CHUNK_PARQUET,
-    "hit_rows": _CHUNK_PARQUET,
+# What each scaf command writes into its output directory. --force deletes a directory
+# only if everything in it, at any depth, is something *that* command writes there: a
+# file of another artifact type (say query_members.parquet copied into an index) or a
+# private file whose name merely looks like a scaf temporary file is in the way.
+_CHUNK_PARQUET = r"chunk-\d{6}\.parquet"
+LAYOUTS = {
+    "cluster": {
+        "files": {"query_members.parquet", "query_scaffolds.parquet", "query_edits.parquet", "rejected.parquet"},
+        "dirs": {TASKS: None},                                   # no task records
+    },
+    "build": {
+        "files": set(),
+        "dirs": {TASKS: r"(chunk-\d{6}|shard-[0-9a-f]{2})\.json", "spill": r"chunk-\d{6}\.arrow",
+                 "catalog_rows": _CHUNK_PARQUET, "rejected": _CHUNK_PARQUET},
+        "shards": True,
+        "removed_before_publish": {"spill"},
+    },
+    "search": {
+        "files": {"group_hits.parquet", "edit_evidence.parquet", "group_counts.parquet"},
+        "dirs": {TASKS: r"search-[0-9a-f]{2}\.json", "_parts": r"[0-9a-f]{2}\.(hits|edits)\.parquet"},
+    },
+    "scan": {
+        "files": {"group_hits.parquet", "edit_evidence.parquet", "group_counts.parquet", "hit_index.arrow"},
+        "dirs": {TASKS: r"scan-chunk-\d{6}\.json", "_parts": r"chunk-\d{6}\.(hits|edits)\.parquet",
+                 "hit_rows": _CHUNK_PARQUET, "rejected": _CHUNK_PARQUET},
+    },
 }
+COMMAND_OF_ARTIFACT = {"queries": "cluster", "index": "build"}      # runs: their manifest's "mode"
 SHARDS_DIR = "shards"
 _SHARD_NAME = re.compile(r"^[0-9a-f]{2}$")
 SHARD_FILE_NAMES = frozenset({"dict.arrow", "fp.bin", "fp_lid.bin", "popstart.bin", "members.bin", "offsets.bin"})
-OWN_ENTRIES = OWN_FILES | frozenset(OWN_DIRS) | {SHARDS_DIR}
-_TMP_NAME = re.compile(r"^\..+\.tmp(-\d+)?$")
+# Temporary names scaf itself uses: ".<final name>.tmp-<pid>" (atomic writes) and
+# ".<final name>.tmp" (spill and export files). Accepted only around a *valid* final
+# name, and only in an unpublished directory - a finished artifact has none.
+_TMP_NAME = re.compile(r"^\.(?P<base>.+)\.tmp(-\d+)?$")
 _BLOCK = 1 << 22
 
 
@@ -125,8 +138,9 @@ def load_manifest(path, artifact: str | None = None) -> dict:
         raise ScafError("INDEX_CORRUPT", f"{mf} is unreadable: {exc}") from exc
     if data.get("format_version") != FORMAT_VERSION:
         raise ScafError("INDEX_CORRUPT",
-                        f"{mf} has format_version {data.get('format_version')!r}, "
-                        f"this scaf reads {FORMAT_VERSION}")
+                        f"{path} was written by another version of scaf (on-disk format "
+                        f"{data.get('format_version')!r}, this scaf reads {FORMAT_VERSION})",
+                        hint="Recreate it with this version: rerun the command that made it with --force.")
     if data.get("tool") != TOOL or data.get("artifact") not in ARTIFACTS:
         raise ScafError("INPUT_INVALID", f"{path} was not created by scaf ({mf} is another tool's file)")
     if artifact and data.get("artifact") != artifact:
@@ -146,10 +160,8 @@ def _read_own(path: Path):
     return data
 
 
-def _registered_files(data: dict | None) -> set[str] | None:
-    """Row and shard files a published manifest accounts for; None if it lists none."""
-    if not data or "chunks" not in data and "shards" not in data:
-        return None
+def _registered_files(data: dict) -> set[str]:
+    """Row and shard files a published manifest accounts for."""
     files = set()
     for chunk in data.get("chunks", []):
         for kind in chunk.get("files", {}):
@@ -159,46 +171,75 @@ def _registered_files(data: dict | None) -> set[str] | None:
     return files
 
 
+def _command_of(manifest_data: dict | None, state_data: dict | None) -> str | None:
+    if manifest_data:
+        artifact = manifest_data.get("artifact")
+        command = manifest_data.get("mode") if artifact == "run" else COMMAND_OF_ARTIFACT.get(artifact)
+        return command if command in LAYOUTS else None
+    if state_data and state_data.get("command") in LAYOUTS:
+        return state_data["command"]
+    return None
+
+
 def removable(out: Path) -> tuple[bool, list[str]]:
     """May --force delete this directory? Returns (it is scaf's, paths that are not).
 
     The directory must identify itself as scaf's: a manifest naming a scaf artifact,
     or the state file of an interrupted scaf command - the mere presence of a file
-    called manifest.json proves nothing. And it must hold nothing scaf does not
-    create, *at any depth*: a stray file next to the outputs, or inside
-    catalog_rows/ or a shard directory, is never deleted with them. In a published
-    artifact the row and shard files must also be the ones its manifest lists.
-    Symbolic links are never scaf's.
+    called manifest.json proves nothing. And every entry in it, at any depth, must be
+    something the command that made it writes there:
+
+    * names are checked against that command's layout, not against the union of all
+      commands (a queries file inside an index is foreign);
+    * a published artifact holds exactly what its manifest lists, and no temporary
+      files at all;
+    * an unpublished one may hold temporary files, but only scaf's own form of them
+      (".<valid name>.tmp" or ".<valid name>.tmp-<pid>");
+    * symbolic links are never scaf's.
     """
     manifest_data = _read_own(out / MANIFEST) if (out / MANIFEST).exists() else None
     state_data = _read_own(out / STATE) if (out / STATE).exists() else None
-    own = bool(manifest_data and manifest_data.get("artifact") in ARTIFACTS) or \
-        bool(state_data and state_data.get("command") in COMMANDS_WITH_STATE)
-    registered = _registered_files(manifest_data)
+    command = _command_of(manifest_data, state_data)
+    own = command is not None and (
+        bool(manifest_data and manifest_data.get("artifact") in ARTIFACTS)
+        or bool(state_data and state_data.get("command") == command))
+    if not own:
+        return False, []
+    layout = LAYOUTS[command]
+    published = manifest_data is not None
+    registered = _registered_files(manifest_data) if published else None
+    listed_files = set(manifest_data.get("files", {})) if published else None
     foreign: list[str] = []
 
-    def is_plain_file(path: Path) -> bool:
+    def plain_file(path: Path) -> bool:
         return path.is_file() and not path.is_symlink()
 
+    def accept(path: Path, rel: str, valid) -> bool:
+        """valid(name) -> is this final name allowed here."""
+        if not plain_file(path):
+            return False
+        match = _TMP_NAME.match(path.name)
+        if match:
+            return not published and valid(match.group("base"))
+        return valid(path.name)
+
+    top_files = {MANIFEST, STATE} | (layout["files"] & listed_files if published else layout["files"])
     for entry in sorted(out.iterdir(), key=lambda e: e.name):
         name = entry.name
-        if _TMP_NAME.match(name) and is_plain_file(entry):
-            continue
-        if name in OWN_FILES:
-            if not is_plain_file(entry):
-                foreign.append(name)
-        elif name in OWN_DIRS:
+        if name in layout["dirs"] and not (published and name in layout.get("removed_before_publish", ())):
             if entry.is_symlink() or not entry.is_dir():
                 foreign.append(name)
                 continue
-            listed = registered is not None and name in ("catalog_rows", "rejected", "hit_rows")
+            pattern = layout["dirs"][name]
+            regex = re.compile(f"^{pattern}$") if pattern else None
+            check_registered = published and name in ("catalog_rows", "rejected", "hit_rows")
             for child in sorted(entry.iterdir(), key=lambda e: e.name):
                 rel = f"{name}/{child.name}"
-                ok = is_plain_file(child) and (bool(_TMP_NAME.match(child.name)) or (
-                    bool(OWN_DIRS[name].match(child.name)) and (not listed or rel in registered)))
+                ok = accept(child, rel, lambda base, n=name: regex is not None and bool(regex.match(base)) and (
+                    not check_registered or f"{n}/{base}" in registered))
                 if not ok:
                     foreign.append(rel)
-        elif name == SHARDS_DIR:
+        elif name == SHARDS_DIR and layout.get("shards"):
             if entry.is_symlink() or not entry.is_dir():
                 foreign.append(name)
                 continue
@@ -209,13 +250,12 @@ def removable(out: Path) -> tuple[bool, list[str]]:
                     continue
                 for child in sorted(shard.iterdir(), key=lambda e: e.name):
                     child_rel = f"{rel}/{child.name}"
-                    ok = is_plain_file(child) and (bool(_TMP_NAME.match(child.name)) or (
-                        child.name in SHARD_FILE_NAMES and (registered is None or child_rel in registered)))
-                    if not ok:
+                    if not accept(child, child_rel, lambda base, r=rel: base in SHARD_FILE_NAMES and (
+                            not published or f"{r}/{base}" in registered)):
                         foreign.append(child_rel)
-        else:
+        elif not accept(entry, name, lambda base: base in top_files):
             foreign.append(name)
-    return own, foreign
+    return True, foreign
 
 
 def prepare_output(out, state: dict, force: bool) -> tuple[Path, bool]:
@@ -226,7 +266,7 @@ def prepare_output(out, state: dict, force: bool) -> tuple[Path, bool]:
     or published one is only replaced with ``force``, and only if scaf made it.
     """
     out = Path(out)
-    state = json.loads(canonical_json({"tool": TOOL, **state}))  # compare in JSON terms
+    state = json.loads(canonical_json({"tool": TOOL, "format_version": FORMAT_VERSION, **state}))
     resumed = False
     if out.exists():
         if not out.is_dir():
@@ -257,6 +297,13 @@ def prepare_output(out, state: dict, force: bool) -> tuple[Path, bool]:
                         hint="Move those files away, or choose another --out.",
                         details={"foreign_entries": foreign[:20], "foreign_count": len(foreign)})
                 shutil.rmtree(out)
+            elif not published and previous is not None and previous.get("format_version") != FORMAT_VERSION:
+                raise ScafError(
+                    "OUTPUT_EXISTS",
+                    f"{out} holds a run interrupted by another version of scaf (on-disk format "
+                    f"{previous.get('format_version', 'before 2')}, this scaf writes {FORMAT_VERSION}); "
+                    "its finished tasks cannot be reused",
+                    hint="Pass --force to start over, or finish it with the scaf version that started it.")
             elif not published and previous is not None:
                 changed = _input_change(previous, state)
                 if changed:
@@ -321,7 +368,7 @@ class Ledger:
         return self.dir / f"{task_id}.json"
 
     def get(self, task_id: str) -> dict | None:
-        """The record of a finished task whose outputs are all still present."""
+        """The record of a finished task of this format whose outputs are all still present."""
         path = self._path(task_id)
         if not path.exists():
             return None
@@ -329,14 +376,40 @@ class Ledger:
             record = read_json(path)
         except (OSError, ValueError):
             return None
+        if not isinstance(record, dict) or record.get("format_version") != FORMAT_VERSION:
+            return None
         for rel in record.get("outputs", {}):
             if not (self.out / rel).exists():
                 return None
         return record
 
+    def discard(self, task_id: str) -> None:
+        try:
+            os.remove(self._path(task_id))
+        except FileNotFoundError:
+            pass
+
+    def keep_verified(self, expected: dict[str, str]) -> list[str]:
+        """Drop records of input tasks that did not record exactly the expected input hash.
+
+        ``expected`` maps task id -> SHA-256 of the input chunk it must have processed.
+        Returns the ids that were dropped; those tasks run again.
+        """
+        dropped = []
+        for task_id, digest in expected.items():
+            path = self._path(task_id)
+            if not path.exists():
+                continue
+            record = self.get(task_id)
+            if record is None or record.get("result", {}).get("input_sha256") != digest:
+                self.discard(task_id)
+                dropped.append(task_id)
+        return dropped
+
     def register(self, task_id: str, result: dict, outputs: list[str]) -> dict:
         record = {
             "task": task_id,
+            "format_version": FORMAT_VERSION,
             "result": result,
             "outputs": {rel: sha256_file(self.out / rel) for rel in sorted(outputs)},
         }

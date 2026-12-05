@@ -121,7 +121,7 @@ def _build_chunk(payload: dict) -> dict:
                 pa.array(cols3[2], pa.uint64())], schema=SPILL_SCHEMA))
     tmp.replace(spill)
     return {"task": f"chunk-{cid:06d}", "outputs": outputs,
-            "result": {"chunk_id": cid, "n_rows": n, **counts}}
+            "result": {"chunk_id": cid, "n_rows": n, "input_sha256": payload["sha256"], **counts}}
 
 
 def _write_bin(path: Path, array: np.ndarray) -> None:
@@ -274,13 +274,19 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
 
     timings = {"plan_s": lap()}
     chunk_tasks = [(chunk_name(cid), cid) for cid in chunk_ids]
+    shard_tasks = [(f"shard-{keys.shard_name(s)}", s) for s in range(keys.N_SHARDS)]
+    # Reuse a finished chunk only if it recorded exactly the input this plan expects.
+    dropped = ledger.keep_verified({chunk_name(c["chunk_id"]): c["sha256"] for c in plan["chunks"]})
+    if dropped:
+        log("tasks_recomputed", tasks=dropped[:20], count=len(dropped), reason="input not verified")
+        for task, _ in shard_tasks:          # shards are built from the chunks: rebuild them too
+            ledger.discard(task)
     done = {cid for task, cid in chunk_tasks if ledger.get(task) is not None}
     stage1 = run_staged(out, ledger, "chunk", chunk_tasks, io_tables.iter_payloads(plan, done),
                         _build_chunk, workers, _init_worker, initargs, log, faults)
     timings["normalize_s"] = lap()
     spill_bytes = sum(f.stat().st_size for f in (out / "spill").glob("*.arrow"))
 
-    shard_tasks = [(f"shard-{keys.shard_name(s)}", s) for s in range(keys.N_SHARDS)]
     todo = [s for task, s in shard_tasks if ledger.get(task) is None]
     stage2 = run_staged(out, ledger, "shard", shard_tasks, todo, _build_shard, workers,
                         _init_worker, initargs, log, faults)
