@@ -119,7 +119,8 @@ def _kernel_shard(sh, ctx: SearchContext, engine: str, stats: dict):
             stats["pairs_within_bounds"] += int(sh.popstart[code, min(b_hi, 2048) + 1] - sh.popstart[code, min(b_lo, 2049)])
         if engine == "gpu":
             from . import kernel_gpu
-            r, t, c = kernel_gpu.similarity_hits(targets, b, ref_words, a, thr, stats=stats)
+            r, t, c = kernel_gpu.similarity_hits(targets, b, ref_words, a, thr, stats=stats,
+                                                 group=qs.group_of_ref[ref_ids], rank=ref_ids)
         else:
             r, t, c = kernel_cpu.similarity_hits(targets, b, ref_words, a, thr)
         if len(r):
@@ -227,11 +228,13 @@ def _reference_shard(sh, ctx: SearchContext):
     return rows, edit_rows
 
 
-def _init_search(index_path: str, queries_path: str, threshold: str, edit_table: list, engine: str,
+def _init_search(index_path: str, queries_path: str, threshold: str, edit_rules: tuple, engine: str,
                  out: str) -> None:
+    # Keep initializer arguments tiny: a large pickle makes the parent wait for each
+    # spawned worker to boot before it can start the next one. The edit table is read here.
     qs = QuerySet.load(queries_path)
     _S.update(index=Index(index_path), engine=engine, out=Path(out),
-              ctx=SearchContext(qs, Threshold.parse(threshold), edit_table))
+              ctx=SearchContext(qs, Threshold.parse(threshold), qs.edit_table(edit_rules)))
 
 
 def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine: str = "cpu",
@@ -260,8 +263,8 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
 
     tasks = [(f"search-{keys.shard_name(s)}", s) for s in index.shard_ids]
     todo = [s for task, s in tasks if ledger.get(task) is None]
-    initargs = (str(index.path), str(qs.path), run_cfg.search_threshold.text,
-                qs.edit_table(run_cfg.edit_rules), engine, str(out))
+    initargs = (str(index.path), str(qs.path), run_cfg.search_threshold.text, run_cfg.edit_rules,
+                engine, str(out))
     stage = run_staged(out, ledger, "search", tasks, todo, _search_shard, workers, _init_search,
                        initargs, log, FaultCounter())
 

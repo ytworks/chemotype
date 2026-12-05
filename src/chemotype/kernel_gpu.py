@@ -1,7 +1,10 @@
 """GPU similarity kernel (CuPy): tiles of external scaffolds x reference scaffolds.
 
 The device computes AND + popcount and the exact integer threshold test for a
-whole tile and compacts the accepted pairs; only hits travel back to the host.
+whole tile, keeps per external scaffold only the best reference of each group
+within the tile (maximum score, ties to the smallest reference rank), and
+compacts what is left; only those hits travel back to the host, which merges
+tiles.
 A tile is 32,768 external x 64 reference scaffolds by default, i.e. a 4 MiB
 uint16 result buffer. On device out-of-memory the block size is halved and the
 unfinished block retried; if the smallest block still does not fit, that block
@@ -41,6 +44,33 @@ void tanimoto_tile(const unsigned long long* targets, const int* b,
     /* accepted pairs store common bits + 1 so that 0 means "no hit" */
     out[idx] = ((p + q) * c >= p * ((long long)a[j] + b[i])) ? (unsigned short)(c + 1) : 0;
 }
+
+/* Keep a hit only if no other hit of the same target and the same group in this
+   tile beats it: higher score c/(a+b-c), or equal score and smaller rank. */
+extern "C" __global__
+void group_max_filter(const unsigned short* out, const int* b, const int* a,
+                      const int* group, const int* rank,
+                      const int n_t, const int n_r, unsigned short* keep)
+{
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long long)n_t * n_r) return;
+    const int i = (int)(idx / n_r);
+    const int j = (int)(idx % n_r);
+    const unsigned short v = out[idx];
+    if (v == 0) { keep[idx] = 0; return; }
+    const long long c = (long long)v - 1;
+    const long long den = (long long)a[j] + b[i] - c;
+    for (int k = 0; k < n_r; ++k) {
+        if (k == j || group[k] != group[j]) continue;
+        const unsigned short w = out[(long long)i * n_r + k];
+        if (w == 0) continue;
+        const long long c2 = (long long)w - 1;
+        const long long den2 = (long long)a[k] + b[i] - c2;
+        const long long left = c2 * den, right = c * den2;
+        if (left > right || (left == right && rank[k] < rank[j])) { keep[idx] = 0; return; }
+    }
+    keep[idx] = v;
+}
 """
 
 
@@ -59,8 +89,9 @@ class CupyBackend:
             count = cupy.cuda.runtime.getDeviceCount()
             if count < 1:
                 raise RuntimeError("no CUDA device")
-            self._kernel = cupy.RawKernel(_KERNEL_SOURCE, "tanimoto_tile")
-            self._kernel.compile()
+            module = cupy.RawModule(code=_KERNEL_SOURCE)
+            self._kernel = module.get_function("tanimoto_tile")
+            self._filter = module.get_function("group_max_filter")
         except Exception as exc:
             raise ScafError(
                 "GPU_UNAVAILABLE", f"no usable CUDA device: {exc}",
@@ -71,7 +102,7 @@ class CupyBackend:
     def upload(self, array: np.ndarray):
         return self.cp.asarray(array)
 
-    def tile(self, targets, b, refs, a, p: int, q: int):
+    def tile(self, targets, b, refs, a, p: int, q: int, group=None, rank=None):
         cp = self.cp
         n_t, n_r = int(targets.shape[0]), int(refs.shape[0])
         out = cp.zeros(n_t * n_r, dtype=cp.uint16)
@@ -79,6 +110,10 @@ class CupyBackend:
         blocks = (n_t * n_r + threads - 1) // threads
         self._kernel((blocks,), (threads,), (targets, b, refs, a, np.int32(n_t), np.int32(n_r),
                                              np.int64(p), np.int64(q), out))
+        if group is not None:
+            keep = cp.zeros(n_t * n_r, dtype=cp.uint16)
+            self._filter((blocks,), (threads,), (out, b, a, group, rank, np.int32(n_t), np.int32(n_r), keep))
+            out = keep
         hit = cp.flatnonzero(out)
         common = out[hit].astype(cp.int64) - 1
         hit = cp.asnumpy(hit).astype(np.int64)
@@ -108,8 +143,15 @@ def require_device() -> None:
 
 def similarity_hits(targets: np.ndarray, b: np.ndarray, refs: np.ndarray, a: np.ndarray, thr: Threshold,
                     stats: dict | None = None, backend=None, tile_targets: int = TILE_TARGETS,
-                    tile_refs: int = TILE_REFS, min_tile_targets: int = MIN_TILE_TARGETS):
-    """Same contract as :func:`kernel_cpu.similarity_hits` (targets ordered by ON count)."""
+                    tile_refs: int = TILE_REFS, min_tile_targets: int = MIN_TILE_TARGETS,
+                    group: np.ndarray | None = None, rank: np.ndarray | None = None):
+    """Same contract as :func:`kernel_cpu.similarity_hits` (targets ordered by ON count).
+
+    With ``group`` and ``rank`` (one value per reference), the device drops every
+    hit that another reference of the same group in the same tile beats, so the
+    result is a subset that has the same maximum and the same tie-break winner
+    per (group, target). Blocks that fall back to the CPU return all their pairs.
+    """
     n, m = targets.shape[0], refs.shape[0]
     empty = np.zeros(0, dtype=np.int64)
     if n == 0 or m == 0:
@@ -135,9 +177,14 @@ def similarity_hits(targets: np.ndarray, b: np.ndarray, refs: np.ndarray, a: np.
         out_c.append(c)
         stats["gpu_blocks_on_cpu"] += 1
 
+    reduce_groups = group is not None
+    if reduce_groups and rank is None:
+        rank = np.arange(m)
     try:
         refs_dev = backend.upload(np.ascontiguousarray(refs).reshape(m, FP_WORDS))
         a_dev = backend.upload(a.astype(np.int32))
+        group_dev = backend.upload(np.asarray(group).astype(np.int32)) if reduce_groups else None
+        rank_dev = backend.upload(np.asarray(rank).astype(np.int32)) if reduce_groups else None
     except Exception as exc:
         if not backend.is_oom(exc):
             raise
@@ -158,8 +205,13 @@ def similarity_hits(targets: np.ndarray, b: np.ndarray, refs: np.ndarray, a: np.
                 e = t0 + int(np.searchsorted(b[t0:t1], hi, "right"))
                 if e <= s:
                     continue
-                t, r, c = backend.tile(targets_dev[s - t0:e - t0], b_dev[s - t0:e - t0],
-                                       refs_dev[j0:j1], a_dev[j0:j1], thr.p, thr.q)
+                if reduce_groups:
+                    t, r, c = backend.tile(targets_dev[s - t0:e - t0], b_dev[s - t0:e - t0],
+                                           refs_dev[j0:j1], a_dev[j0:j1], thr.p, thr.q,
+                                           group_dev[j0:j1], rank_dev[j0:j1])
+                else:
+                    t, r, c = backend.tile(targets_dev[s - t0:e - t0], b_dev[s - t0:e - t0],
+                                           refs_dev[j0:j1], a_dev[j0:j1], thr.p, thr.q)
                 part_r.append(r + j0)
                 part_t.append(t + s)
                 part_c.append(c)

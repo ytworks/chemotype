@@ -309,3 +309,29 @@ def test_automatic_chunk_size_survives_resume_with_other_worker_count(capsys, tm
     assert res["resumed"] is True and res["tasks_reused"] == 2 and res["chunk_rows"] == 7500
     assert res["input_rows"] == 30000
     assert scaf(capsys, "verify", tmp_path / "index", "--deep")["failed"] == 0
+
+
+def test_uint64_row_ids(capsys, tmp_path, monkeypatch):
+    """Catalogs beyond the uint32 range switch the member arrays to uint64 (forced here)."""
+    from chemotype import index_build
+    monkeypatch.setattr(index_build, "UINT32_ROWS", 10)
+    rows = [["x", f"V{i}", smi] for i, smi in enumerate(molgen.molecules(31, 600))]
+    write_tsv(tmp_path / "ext.tsv", ["source_id", "vendor_id", "smiles"], rows)
+    write_tsv(tmp_path / "seeds.tsv", ["seed_id", "smiles"],
+              [[f"S{i}", smi] for i, smi in enumerate(molgen.molecules(32, 60))])
+    write_catalog(tmp_path / "catalog.json", [{"path": "ext.tsv"}])
+    scaf(capsys, "cluster", "--seeds", tmp_path / "seeds.tsv", "--out", tmp_path / "q")
+    scaf(capsys, "build", "--catalog", tmp_path / "catalog.json", "--chunk-rows", 100, "--workers", 1,
+         "--out", tmp_path / "index")
+    info = scaf(capsys, "inspect", tmp_path / "index")
+    assert info["manifest"]["row_id_dtype"] == "uint64"
+    shard = next(p for p in (tmp_path / "index" / "shards").iterdir())
+    n_rows = pq.read_table(shard / "dict.parquet")["member_count"].to_numpy().sum()
+    assert (shard / "members.bin").stat().st_size == 8 * n_rows
+    assert scaf(capsys, "verify", tmp_path / "index", "--deep")["failed"] == 0
+    common = ["--queries", tmp_path / "q", "--threshold", "0.5", "--workers", 1]
+    scaf(capsys, "search", "--index", tmp_path / "index", *common, "--out", tmp_path / "search")
+    scaf(capsys, "scan", "--catalog", tmp_path / "catalog.json", *common, "--out", tmp_path / "scan")
+    assert comparable(tmp_path / "search") == comparable(tmp_path / "scan")
+    assert exported(capsys, tmp_path / "search", tmp_path / "xs") == exported(capsys, tmp_path / "scan", tmp_path / "xc")
+    assert scaf(capsys, "verify", tmp_path / "search")["failed"] == 0

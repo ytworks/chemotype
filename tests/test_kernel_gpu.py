@@ -30,7 +30,7 @@ class FakeBackend:
             raise FakeOOM()
         return array
 
-    def tile(self, targets, b, refs, a, p, q):
+    def tile(self, targets, b, refs, a, p, q, group=None, rank=None):
         n_t, n_r = targets.shape[0], refs.shape[0]
         if self.max_cells is not None and n_t * n_r > self.max_cells:
             self.ooms += 1
@@ -38,6 +38,19 @@ class FakeBackend:
         self.tiles.append((n_t, n_r))
         c = np.bitwise_count(targets[:, None, :] & refs[None, :, :]).sum(axis=2, dtype=np.int64)
         ok = (p + q) * c >= p * (a[None, :].astype(np.int64) + b[:, None].astype(np.int64))
+        if group is not None:               # same rule as the device's group_max_filter
+            den = a[None, :].astype(np.int64) + b[:, None].astype(np.int64) - c
+            hit = ok.copy()                 # decisions read the unfiltered hits, like the device
+            for i in range(n_t):
+                js = np.flatnonzero(hit[i])
+                for j in js:
+                    for k in js:
+                        if k == j or group[k] != group[j]:
+                            continue
+                        left, right = c[i, k] * den[i, j], c[i, j] * den[i, k]
+                        if left > right or (left == right and rank[k] < rank[j]):
+                            ok[i, j] = False
+                            break
         t, r = np.nonzero(ok)
         return t, r, c[t, r]
 
@@ -154,3 +167,32 @@ def test_cupy_backend_equals_cpu_kernel(data, threshold):
     thr = Threshold.parse(threshold)
     got = kernel_gpu.similarity_hits(T, b, R, a, thr, backend=backend, tile_targets=1024)
     assert same(got, kernel_cpu.similarity_hits(T, b, R, a, thr))
+
+
+def _winners(r, t, c, a, b, group, rank):
+    """Reduce pairs to {(group, target): (num, den, rank)} with the judging rule."""
+    g = group[r]
+    keep = kernel_cpu.best_per_group(g, t, rank[r], c, a[r] + b[t] - c)
+    return {(int(g[i]), int(t[i])): (int(c[i]), int(a[r[i]] + b[t[i]] - c[i]), int(rank[r[i]])) for i in keep}
+
+
+@pytest.mark.parametrize("threshold", ["0.2", "0.5", "0.75"])
+def test_device_side_group_maximum_keeps_the_winners(data, threshold):
+    T, b, R, a = data
+    rng = random.Random(4)
+    group = np.array([rng.randrange(20) for _ in range(R.shape[0])])
+    rank = np.array(rng.sample(range(1000), R.shape[0]))     # tie-break order unrelated to position
+    thr = Threshold.parse(threshold)
+    all_r, all_t, all_c = kernel_cpu.similarity_hits(T, b, R, a, thr)
+    want = _winners(all_r, all_t, all_c, a, b, group, rank)
+    r, t, c = kernel_gpu.similarity_hits(T, b, R, a, thr, backend=FakeBackend(), tile_targets=512,
+                                         tile_refs=64, group=group, rank=rank)
+    assert _winners(r, t, c, a, b, group, rank) == want
+    assert len(r) <= len(all_r)
+    if threshold == "0.2":
+        assert len(r) < len(all_r)                             # the device really dropped pairs
+    # Mixed: some blocks reduced on the device, others returned in full by the CPU fallback.
+    stats = {}
+    r, t, c = kernel_gpu.similarity_hits(T, b, R, a, thr, stats=stats, backend=FakeBackend(max_cells=200 * 64),
+                                         tile_targets=256, min_tile_targets=256, group=group, rank=rank)
+    assert _winners(r, t, c, a, b, group, rank) == want

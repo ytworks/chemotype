@@ -29,6 +29,7 @@ from .parallel import FaultCounter, run_tasks
 CATALOG_COLUMNS = ["source_id", "vendor_id", "smiles"]
 SPILL_SCHEMA = pa.schema([("kind", pa.uint8()), ("key", pa.binary()), ("row_id", pa.uint64())])
 POP_SLOTS = fpbits.FP_BITS + 2  # ON counts 0..2048, plus the end position
+UINT32_ROWS = 1 << 32           # catalogs with more rows store member row ids as uint64
 
 _G: dict = {}
 
@@ -239,7 +240,7 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
     log("plan_start", files=len(specs), chunk_rows=chunk_rows)
     plan = io_tables.plan_inputs(specs, chunk_rows, CATALOG_COLUMNS)
     n_rows = plan["n_rows"]
-    row_dtype = "<u4" if n_rows <= 1 << 32 else "<u8"
+    row_dtype = "<u4" if n_rows <= UINT32_ROWS else "<u8"   # fixed before any task starts
     identity = io_tables.input_identity(plan)
     state = {"command": "build", "inputs": identity, "chem": cfg.digest, "chunk_rows": chunk_rows}
     out, resumed = manifest.prepare_output(out, state, force)

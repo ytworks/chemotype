@@ -147,12 +147,13 @@ def bit_frequencies(chemistry: chem.Chemistry, smiles: list) -> list[list[int]]:
     return freq.tolist()
 
 
-def _init_scan(queries_path: str, threshold: str, edit_table: list, bit_freq, strategy: str,
+def _init_scan(queries_path: str, threshold: str, edit_rules: tuple, bit_freq, strategy: str,
                cache_size: int, out: str) -> None:
+    # Initializer arguments stay small (see search._init_search); the edit table is read here.
     qs = QuerySet.load(queries_path)
     _W.update(out=Path(out), strategy=strategy, cache={}, cache_size=cache_size,
               chemistry=chem.Chemistry(qs.manifest["chem"]["fingerprint"]),
-              judge=Judge(qs, Threshold.parse(threshold), [tuple(e) for e in edit_table], bit_freq))
+              judge=Judge(qs, Threshold.parse(threshold), qs.edit_table(edit_rules), bit_freq))
 
 
 def _evaluate(judge: Judge, strategy: str, pending: dict, stats: dict) -> dict:
@@ -314,7 +315,7 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
 
     tasks = [(f"scan-{chunk_name(c['chunk_id'])}", c["chunk_id"]) for c in plan["chunks"]]
     done = {cid for task, cid in tasks if ledger.get(task) is not None}
-    initargs = (str(qs.path), run_cfg.search_threshold.text, edit_table, bit_freq, strategy,
+    initargs = (str(qs.path), run_cfg.search_threshold.text, run_cfg.edit_rules, bit_freq, strategy,
                 cache_size, str(out))
     stage = run_staged(out, ledger, "scan", tasks, io_tables.iter_payloads(plan, done), _scan_chunk,
                        workers, _init_scan, initargs, log, FaultCounter())

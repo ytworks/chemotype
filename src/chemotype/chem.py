@@ -82,7 +82,12 @@ def _search_copy(smiles: str):
             atom.SetIsotope(0)
         Chem.RemoveStereochemistry(mol)
         mol = Chem.RemoveHs(mol)
-        frags = Chem.GetMolFrags(mol, asMols=True) if mol.GetNumAtoms() else ()
+        if mol.GetNumAtoms() == 0:
+            frags = ()
+        elif len(Chem.GetMolFrags(mol)) == 1:
+            frags = (mol,)          # the common case: no copy per fragment
+        else:
+            frags = Chem.GetMolFrags(mol, asMols=True)
     except Exception:
         return SANITIZE_ERROR, None
 
