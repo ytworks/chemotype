@@ -1,0 +1,10 @@
+profile: scaf-chem-v1
+cluster_threshold: "0.65"
+fingerprint:
+  type: morgan
+  radius: 2
+  fp_size: 2048
+  count_simulation: false
+  include_chirality: false
+  use_bond_types: true
+  include_ring_membership: true

@@ -1,0 +1,6 @@
+{
+  "files": [
+    {"path": "external.tsv", "format": "tsv"}
+  ],
+  "columns": {"source_id": "source_id", "vendor_id": "vendor_id", "smiles": "smiles"}
+}
