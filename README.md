@@ -1,6 +1,7 @@
 # chemotype
 
 `scaf` — scaffold clustering and similarity search for large SMILES catalogs.
+([日本語ガイド](README.ja.md))
 
 Give it a few thousand reference compounds and an external catalog of tens of millions to
 a billion enumerated 2D structures. It groups the references by scaffold similarity and
@@ -20,6 +21,7 @@ docker build -t chemotype .
 cd examples
 alias scaf='docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/data chemotype'
 
+scaf doctor                                   # versions, CPU kernel, GPUs, built-in self-test
 scaf cluster --seeds seeds.tsv --out queries
 scaf build   --catalog catalog.json --out index
 scaf search  --queries queries --index index --config run.yml --out run
@@ -41,19 +43,24 @@ unprivileged `scaf` user.
 | Build | Command |
 |---|---|
 | CPU | `docker build -t chemotype .` |
-| GPU (CuPy, CUDA 12) | `docker build -t chemotype:gpu --build-arg VARIANT=gpu .` then `docker run --gpus '"device=0"' ... chemotype:gpu search --engine gpu ...` |
-| GPU tests | `docker build -t chemotype:gpu-test --build-arg VARIANT=gpu --target test . && docker run --rm --gpus '"device=0"' chemotype:gpu-test` |
+| GPU (CuPy, CUDA 12 wheels) | `docker build -t chemotype:gpu --build-arg VARIANT=gpu .` |
 | Tests | `docker build -t chemotype:test --target test . && docker run --rm chemotype:test` |
+| GPU tests | `docker build -t chemotype:gpu-test --build-arg VARIANT=gpu --target test . && docker run --rm --gpus '"device=0"' chemotype:gpu-test` |
 
-Without Docker: `pip install .` (Python ≥ 3.10; add `.[gpu]` for CuPy).
+GPU use: `docker run --rm --gpus '"device=0,1"' --user "$(id -u):$(id -g)" -v "$PWD":/data chemotype:gpu search --engine gpu --gpu-count 2 ...`
+
+Without Docker: `pip install .` (Python ≥ 3.10; add `.[gpu]` for CuPy). With a C compiler
+present the native CPU kernel is built; without one scaf falls back to a NumPy kernel
+(`scaf doctor` tells you which is active).
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
+| `scaf doctor` | check the installation: versions, CPU kernel, GPUs and their use, built-in example |
 | `scaf cluster` | reference compounds → scaffold groups (`queries/`) |
 | `scaf build` | external catalog → persistent scaffold index (`index/`), for repeated searches |
-| `scaf search` | search an index with a queries directory (`run/`) |
+| `scaf search` | search an index with a queries directory (`run/`); `--engine cpu | gpu | auto | reference` |
 | `scaf scan` | search raw external files once, no index (`run/`) |
 | `scaf export` | counts per group, hit scaffolds, or all matching compounds |
 | `scaf verify` | consistency checks on any directory scaf created |
@@ -79,41 +86,69 @@ compares references against unique scaffolds (not rows) and prunes by ON-bit cou
 `scan` instead keeps the references in an inverted index over fingerprint bits and reads
 the external files once. Both produce the same run directory.
 
-## Status
+Search engines, all writing byte-identical tables:
 
-Implemented and tested: stages 1 and 2 of the design (chemistry, clustering, persistent
-index, single-pass scan, export, verification, resume) on CPU, with an all-pairs reference
-engine that every other path is tested against.
+- **cpu** (default): a small C kernel (AVX-512 VPOPCNTDQ / AVX2 / POPCNT / generic, picked at
+  run time, cache-blocked), one process per worker.
+- **gpu**: CUDA kernels through CuPy, one process per device; only idle devices are taken
+  automatically.
+- **auto**: whichever is estimated to finish first.
+- **reference**: an all-pairs oracle used by the tests.
 
-Measured on one 128-thread host with generated molecules and 2,370 reference scaffolds
-(one run each, default settings; a sanity check, not a tuned benchmark):
+## Measured
 
-| External rows | Unique scaffolds | `build` | `search` | `scan` | `export` (all compounds) |
-|---|---|---|---|---|---|
-| 1,000,000 | 153,161 | 9.6 s | 3.1 s | 9.4 s | 4.5 s for 1.1 M rows |
-| 10,000,000 | 320,708 | 51 s | 3.4 s | 54 s | 37 s for 11.2 M rows |
+One host: 2 × 32 cores / 128 threads with AVX-512, NVIDIA RTX PRO 6000 Blackwell GPUs.
+Generated molecules; the scripts are in `benchmarks/`.
 
-`search` and `scan` returned identical hits at both sizes, and `verify --deep` passed.
+**Design-scale search** — 60,000,000 scaffolds × 1,109 reference scaffolds (66.5 billion
+pairs, 272,013 group–scaffold hits), synthetic index, 30 runs each after one warm-up, whole
+CLI invocation including start-up and writing results:
 
-GPU engine, measured on NVIDIA RTX PRO 6000 Blackwell (one device, driver 595.112.07,
-CuPy 14.2, CUDA 12.9 wheels):
+| Engine | p50 | p95 |
+|---|---|---|
+| cpu, 128 workers | 3.37 s | 3.46 s |
+| gpu, 1 device | 5.91 s | 6.23 s |
+| gpu, 2 devices | 4.61 s | 4.72 s |
 
-- The full suite passes in the GPU test image with `--gpus` (122 passed, 2 skipped; the two
-  skipped tests only apply when no device is present). That includes the device kernel
-  against the CPU kernel, the device-side group maximum, recovery from a real
-  out-of-memory error, and `search --engine gpu` byte-identical to `--engine cpu`.
-- Kernel throughput: about 6 billion pairs/s on one GPU against 11 million pairs/s on one
-  CPU core (4,000,000 synthetic fingerprints x 1,024 references, every pair scored).
-- End to end on the 10 M-row index above (750 M possible pairs) the GPU engine took about
-  5 s and the CPU engine about 3.9 s: at this size start-up and per-shard I/O dominate, so
-  the GPU does not pay off yet. It has not been measured end to end at larger sizes.
-- The engine uses one device.
+The design's provisional target for this case is p95 ≤ 60 s. On this host the CPU engine
+is as fast as two GPUs; with fewer or older cores the GPU engine is the faster one, and
+`--engine auto` chooses.
 
-Not verified:
+**Kernels** — pairs scored per second: native CPU kernel 197 million per core
+(AVX-512; 51 million with POPCNT only; NumPy fallback 11 million); GPU kernel 13 billion per
+device.
 
-- Scale beyond 10 M rows, real vendor catalogs, and the comparison with FPSim2.
-- The thresholds (0.65 / 0.75) are starting values; chemical precision/recall on known
-  series has not been evaluated.
+**Against FPSim2 0.7.5** — 320,693 scaffolds × 2,348 queries at 0.75, one thread each, same
+22,617 hits: scaf native kernel 2.5 s, FPSim2 14.5 s (it searches one query at a time),
+scaf NumPy fallback 39 s.
+
+**Whole pipeline at 100,000,000 rows** (16 TSV files, 2,370 reference scaffolds, one run):
+
+| Step | Time | Rate | Notes |
+|---|---|---|---|
+| `build` | 494 s | 207,000 rows/s | 322,000 scaffolds; index 1.6 GB; temp disk 3.2 GB; peak memory 178 MB (main), 437 MB (worker) |
+| `search` (cpu / gpu) | 1.3 s / 3.1 s | | 24,610 hits; byte-identical |
+| `scan` | 482 s | 212,000 rows/s | same hits as `search` |
+| `export`, all compounds | 135 s | 826,000 rows/s | 111.8 million rows, 886 MB of Parquet |
+| `verify --deep` (index) | 8 s | | all checks pass |
+
+`build` and `scan` are bound by RDKit (about 2,900 molecules per second per core).
+
+## Verification
+
+- The test suite runs in the images above. It covers the worked example of the design;
+  agreement of `search` (cpu, gpu, reference) and `scan` (inverted, block, auto) on groups,
+  reasons, maximum fractions, tie-breaks and exported rows; the native kernel against the
+  NumPy kernel for every instruction-set variant; threshold boundaries and ties;
+  interrupt/resume (fault injection, SIGTERM, a full disk) byte-identical to an
+  uninterrupted run; input edge cases; one million rows on a single scaffold.
+- On a real GPU: the device kernel equals the CPU kernel pair for pair, recovers from a
+  real out-of-memory error, runs on two devices, and `search --engine gpu` is
+  byte-identical to `--engine cpu`.
+
+Not done here, because it needs data this repository does not have: runs on real vendor
+catalogs, and the chemical evaluation of the thresholds (precision/recall on known
+series). The thresholds 0.65 / 0.75 are the design's starting values.
 
 ## Development
 
@@ -123,5 +158,9 @@ docker run --rm chemotype:test                      # full suite
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONPATH=/work/src \
   -v "$PWD":/work -w /work chemotype:test python -m pytest -p no:cacheprovider   # live tree
 ```
+
+Benchmarks: `benchmarks/make_catalog.py` (generated catalog), `make_synthetic_index.py`
+(design-scale index for search), `bench.py` (repeated timing, p50/p95),
+`compare_fpsim2.py`.
 
 License: Apache-2.0.

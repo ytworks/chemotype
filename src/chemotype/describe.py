@@ -117,7 +117,36 @@ TABLES = {
     },
 }
 
+ENGINES = {
+    "cpu": "default. Native AND+popcount kernel (AVX-512 VPOPCNTDQ, AVX2, POPCNT or generic, chosen at run "
+           "time; NumPy fallback when the native kernel is not built) on --workers processes.",
+    "gpu": "CuPy/CUDA. One process per device. --gpu-devices auto takes --gpu-count idle devices and never "
+           "one another process is using; an explicit list such as 0,1 is taken as given. Fails with "
+           "GPU_UNAVAILABLE when no device can be used.",
+    "auto": "estimates the finishing time of cpu and gpu for this job and takes the faster one; uses cpu "
+            "when no idle GPU exists. The result reports engine and engine_reason.",
+    "reference": "all-pairs oracle in plain Python integers, for checking small data.",
+    "guarantee": "every engine writes byte-identical group_hits, edit_evidence and group_counts tables; a "
+                 "search interrupted on one engine can be resumed on another.",
+}
+
+ENVIRONMENT = {
+    "SCAF_KERNEL": "auto (default) | native | numpy - which CPU kernel to use",
+    "CUDA_VISIBLE_DEVICES": "restricts and orders the GPUs scaf may use; device numbers in scaf are positions "
+                            "in that list. Inside Docker use --gpus '\"device=...\"' instead.",
+}
+
+MEASUREMENTS = {
+    "every command": "elapsed_s; peak_rss_mb {main, largest_worker}",
+    "build": "timings {plan_s, normalize_s, index_s, publish_s}; rows_per_s; temp_disk_high_water_bytes",
+    "search": "timings {score_s, write_s}; pairs_possible; pairs_within_bounds; pairs_per_s; workers; "
+              "gpu_devices; gpu_memory_pool_mb; gpu_blocks_on_cpu",
+    "scan": "timings {plan_s, scan_s, write_s}; rows_per_s; rows_per_s_per_worker; cache_hit_rate; pairs_scored",
+    "export": "write_s (from fixed counts to the last byte); rows_per_s; bytes_written; bytes_per_s",
+}
+
 WORKFLOWS = {
+    "first use on a machine": ["scaf doctor"],
     "repeated searches of the same catalog": [
         "scaf cluster --seeds seeds.tsv --out queries/",
         "scaf build --catalog catalog.json --out index/",
@@ -180,6 +209,9 @@ def describe(commands: list[dict]) -> dict:
                 "columns": "optional {source_id, vendor_id, smiles} -> column names in the files",
             },
         },
+        "engines": ENGINES,
+        "environment": ENVIRONMENT,
+        "measurements_in_results": MEASUREMENTS,
         "kinds": {"RING": "key is the canonical Murcko scaffold (atom and bond types kept)",
                   "ACYCLIC": "no ring: key is the canonical parent molecule; only compared with ACYCLIC"},
         "reasons": {
