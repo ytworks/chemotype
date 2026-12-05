@@ -123,3 +123,18 @@ def test_chemistry_mismatch_is_refused(capsys, work):
                "--out", work / "run", expect_ok=False)
     assert res["error"]["code"] == "CONFIG_MISMATCH"
     assert "fingerprint" in res["error"]["details"]["differences"]
+
+
+def test_gpu_engine_without_device_fails_cleanly(capsys, work):
+    from chemotype import kernel_gpu
+    try:
+        kernel_gpu.CupyBackend()
+    except Exception:
+        pass
+    else:
+        pytest.skip("a CUDA device is present")
+    scaf(capsys, "build", "--catalog", work / "catalog.json", "--out", work / "index", "--workers", 1)
+    res = scaf(capsys, "search", "--queries", work / "queries", "--index", work / "index", "--engine", "gpu",
+               "--out", work / "run", expect_ok=False)
+    assert res["error"]["code"] == "GPU_UNAVAILABLE" and res["_status"] == 11
+    assert not (work / "run").exists()                # nothing was created

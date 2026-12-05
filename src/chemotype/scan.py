@@ -232,7 +232,7 @@ def _scan_chunk(payload: dict) -> dict:
     for ck in sorted(rows_of, key=lambda x: (x[0], x[1].encode("utf-8"))):
         outcome = cache[ck]
         members = rows_of[ck]
-        if outcome is _BAD or outcome == _BAD:
+        if outcome == _BAD:
             for i in members:
                 statuses[i] = chem.COMPUTE_ERROR
             continue
