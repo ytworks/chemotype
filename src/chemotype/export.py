@@ -99,9 +99,12 @@ _EXPORT_FILE = re.compile(r"^(groups|scaffolds|G\d+(\.part-\d{5})?)\.(parquet|ts
 # itself a sequence of steps that can be interrupted, so it is written to be repeated
 # any number of times from any point:
 #
-#   a. phase "new": every file named in the new list is removed from the directory
-#      (all old files are in PREVIOUS at this point, so these are new ones); then the
-#      journal phase becomes "restore". From here on nothing is ever deleted again.
+#   a. phase "new": every file named in the new list is removed from the directory,
+#      except one whose name is also in the old list while PREVIOUS no longer holds
+#      the old copy - that file *is* the old one, put back by an earlier rollback that
+#      did not record its progress (written by scaf before the "restore" phase
+#      existed). Then the journal phase becomes "restore". From here on nothing is
+#      ever deleted again.
 #   b. phase "old" or "restore": whatever is in PREVIOUS is moved back. The directory
 #      holds no new file in either phase, so a moved-back file is never touched again.
 #   c. the journal is deleted; STAGING and PREVIOUS go.
@@ -187,14 +190,20 @@ def _rollback(out: Path) -> None:
     journal_path = out / JOURNAL
     if journal_path.exists():
         journal = _read_journal(out)
+        previous = out / PREVIOUS
         if journal["phase"] == "new":
-            for name in journal["new"]:      # every old file is in PREVIOUS: these are new ones
+            old_names = set(journal["old"])
+            for name in journal["new"]:
                 target = out / name
-                if target.is_file() and not target.is_symlink():
-                    target.unlink()
+                if not target.is_file() or target.is_symlink():
+                    continue
+                if name in old_names and not (previous / name).is_file():
+                    # The only copy of the old file is this one: an earlier rollback
+                    # (of a scaf without the "restore" phase) already moved it back.
+                    continue
+                target.unlink()              # the old copy is safe in PREVIOUS: this is a new one
             journal = {**journal, "phase": "restore"}
             _write_journal(out, journal)     # from here on nothing is deleted again
-        previous = out / PREVIOUS
         if previous.is_dir():
             for entry in sorted(previous.iterdir(), key=lambda e: e.name):
                 _rename(entry, out / entry.name)

@@ -1364,3 +1364,92 @@ def test_atomic_writes_never_leave_their_temporary_file(tmp_path, monkeypatch):
     finally:
         monkeypatch.setattr(manifest.os, "replace", real)
     assert list(tmp_path.iterdir()) == []
+
+
+
+# ================================ fifth review round ============================================
+
+def _rollback_as_of_134c3d6(out, stop_after):
+    """The rollback of scaf 134c3d6: delete every new name, then move PREVIOUS back, without
+    recording progress. Stops (the process "dies") after ``stop_after`` filesystem steps."""
+    steps = 0
+
+    def step():
+        nonlocal steps
+        if steps == stop_after:
+            raise KeyboardInterrupt
+        steps += 1
+
+    journal = json.loads((out / export.JOURNAL).read_text())
+    if journal["phase"] == "new":
+        for name in journal["new"]:
+            target = out / name
+            if target.is_file():
+                step()
+                target.unlink()
+    previous = out / export.PREVIOUS
+    for entry in sorted(previous.iterdir(), key=lambda e: e.name):
+        step()
+        os.replace(entry, out / entry.name)
+    step()
+    previous.rmdir()
+    (out / export.JOURNAL).unlink()
+
+
+def test_recovery_of_a_rollback_left_by_the_previous_scaf_version(capsys, tmp_path, exported_twice):
+    """Every state a 134c3d6 rollback could stop in is brought back to the complete previous export."""
+    import shutil
+    out_a, run_b, expected_new = exported_twice
+    old_tree, new_tree = _tree(out_a), _tree(expected_new)
+    out = tmp_path / "left-by-134c3d6"
+    old_names = sorted(old_tree)
+    new_names = sorted(n for n in new_tree if n != "export.json") + ["export.json"]
+    shared = set(old_names) & set(new_names)
+    assert {"G0001.parquet", "export.json"} <= shared               # the reviewer's names exist in both
+    cases = 0
+    for moved in range(len(new_names) + 1):                          # forward failure after `moved` new files
+        for stop_after in range(0, len(new_names) + len(old_names) + 2):
+            if out.exists():
+                shutil.rmtree(out)
+            out.mkdir()
+            (out / export.STAGING).mkdir()
+            (out / export.PREVIOUS).mkdir()
+            for name, data in old_tree.items():
+                (out / export.PREVIOUS / name).write_bytes(data)    # all old files went to PREVIOUS
+            for i, name in enumerate(new_names):
+                place = out if i < moved else out / export.STAGING
+                (place / name).write_bytes(new_tree[name])
+            (out / export.JOURNAL).write_text(json.dumps(
+                {"tool": "scaf", "phase": "new", "old": old_names, "new": new_names}))
+            try:
+                _rollback_as_of_134c3d6(out, stop_after)
+            except KeyboardInterrupt:
+                pass
+            if (out / export.JOURNAL).exists():
+                assert export.recover(out) == "rolled back"
+            else:
+                export.recover(out)
+            assert _tree(out) == old_tree, (moved, stop_after)
+            assert not any((out / n).exists() for n in (export.STAGING, export.PREVIOUS, export.JOURNAL))
+            cases += 1
+    assert cases > 40
+
+    # The reviewer's exact state: G0001.parquet already back, export.json still in PREVIOUS.
+    shutil.rmtree(out)
+    out.mkdir()
+    (out / export.PREVIOUS).mkdir()
+    (out / export.STAGING).mkdir()
+    for name, data in old_tree.items():
+        place = out if name == "G0001.parquet" else out / export.PREVIOUS
+        if name == "export.json" or name == "G0001.parquet":
+            (place / name).write_bytes(data)
+    (out / export.JOURNAL).write_text(json.dumps(
+        {"tool": "scaf", "phase": "new", "old": ["G0001.parquet", "export.json"], "new": new_names}))
+    for name in new_names:
+        if name not in ("G0001.parquet", "export.json"):
+            (out / export.STAGING / name).write_bytes(new_tree[name])
+    assert export.recover(out) == "rolled back"
+    assert (out / "G0001.parquet").read_bytes() == old_tree["G0001.parquet"]
+    assert (out / "export.json").read_bytes() == old_tree["export.json"]
+    scaf(capsys, "export", "--run", run_b, "--out", out, "--force")
+    assert _comparable(_tree(out)) == _comparable(_tree(expected_new))
