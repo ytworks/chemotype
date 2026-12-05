@@ -274,3 +274,23 @@ def test_many_rows_per_scaffold_are_all_exported_in_parts(capsys, tmp_path):
         for f in exp["files"]:
             ids += pq.read_table(tmp_path / f"x-{mode}" / f["file"], columns=["row_id"])["row_id"].to_pylist()
         assert ids == list(range(n))                 # every row, once, in row order
+
+
+def test_export_and_verify_do_not_hold_every_shard_open(capsys, built, tmp_path):
+    """A run whose hits span many shards must work under a small file-descriptor limit."""
+    import resource
+    root, work, _, _, _ = built
+    scaf(capsys, "search", "--queries", work / "queries", "--index", work / "index", "--threshold", "0.4",
+         "--workers", 1, "--out", tmp_path / "run")
+    shards = set(pq.read_table(tmp_path / "run" / "group_hits.parquet")["shard_id"].to_pylist())
+    assert len(shards) > 100
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (96, hard))
+    try:
+        exp = scaf(capsys, "export", "--run", tmp_path / "run", "--out", tmp_path / "hits")
+        ver = scaf(capsys, "verify", tmp_path / "run")
+        deep = scaf(capsys, "verify", work / "index", "--deep")
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert exp["rows_written"] == exp["compound_rows"] > 0
+    assert ver["failed"] == 0 and ver["skipped"] == 0 and deep["failed"] == 0

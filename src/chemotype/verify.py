@@ -226,18 +226,25 @@ def _verify_run(path: Path, mf: dict, deep: bool, index_path, checks: _Checks) -
         if index.digest != mf["index"]["digest"]:
             checks.add("expansion_counts_match", False, "the index is not the one this run searched")
             return
-        shards: dict = {}
+        by_shard: dict[int, list[int]] = {}
+        for i, shard_id in enumerate(hits["shard_id"].to_pylist()):
+            by_shard.setdefault(shard_id, []).append(i)
+        local_ids = hits["local_id"].to_pylist()
         bad = 0
-        for shard_id, local_id, m, k, t in zip(hits["shard_id"].to_pylist(), hits["local_id"].to_pylist(),
-                                               members, kind, key):
-            if shard_id not in shards:
+        for shard_id in sorted(by_shard):          # one shard open at a time
+            try:
                 sh = index.open_shard(shard_id)
-                d = sh.dictionary()
-                shards[shard_id] = (sh, d["kind"].to_pylist(), d["key"].to_pylist())
-            sh, d_kind, d_key = shards[shard_id]
-            if local_id >= sh.n_keys or (d_kind[local_id], d_key[local_id]) != (k, t) \
-                    or len(sh.members_of(local_id)) != m:
-                bad += 1
+            except ScafError:
+                bad += len(by_shard[shard_id])
+                continue
+            d = sh.dictionary()
+            d_kind, d_key = d["kind"].to_pylist(), d["key"].to_pylist()
+            for i in by_shard[shard_id]:
+                local_id = local_ids[i]
+                if local_id >= sh.n_keys or (d_kind[local_id], d_key[local_id]) != (kind[i], key[i]) \
+                        or len(sh.members_of(local_id)) != members[i]:
+                    bad += 1
+            del sh, d, d_kind, d_key
         checks.add("expansion_counts_match", bad == 0,
                    f"{bad} hits disagree with the index" if bad else "", hits=len(members))
     else:

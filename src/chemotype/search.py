@@ -33,7 +33,7 @@ _S: dict = {}
 class SearchContext:
     """Reference-side lookup structures shared by every shard task."""
 
-    def __init__(self, qs: QuerySet, thr: Threshold, edit_rules):
+    def __init__(self, qs: QuerySet, thr: Threshold, edit_table):
         self.qs = qs
         self.thr = thr
         self.kind_refs = {}
@@ -45,7 +45,7 @@ class SearchContext:
         for ref, (g, code) in enumerate(zip(qs.group_of_ref, qs.kind_codes)):
             self.group_refs.setdefault((int(g), int(code)), []).append(ref)
         self.group_refs = {k: np.array(v, dtype=np.int64) for k, v in self.group_refs.items()}
-        self.edit_table = qs.edit_table(edit_rules)
+        self.edit_table = [tuple(e) for e in edit_table]
         self.exact_by_shard: dict[int, list] = {}
         for ref, (kind, key) in enumerate(zip(qs.kinds, qs.keys)):
             shard = keys.shard_of(kind, key.encode("utf-8"))
@@ -225,11 +225,11 @@ def _reference_shard(sh, ctx: SearchContext):
     return rows, edit_rows
 
 
-def _init_search(index_path: str, queries_path: str, threshold: str, edit_rules: tuple, engine: str,
+def _init_search(index_path: str, queries_path: str, threshold: str, edit_table: list, engine: str,
                  out: str) -> None:
     qs = QuerySet.load(queries_path)
     _S.update(index=Index(index_path), engine=engine, out=Path(out),
-              ctx=SearchContext(qs, Threshold.parse(threshold), edit_rules))
+              ctx=SearchContext(qs, Threshold.parse(threshold), edit_table))
 
 
 def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine: str = "cpu",
@@ -255,8 +255,8 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
 
     tasks = [(f"search-{keys.shard_name(s)}", s) for s in index.shard_ids]
     todo = [s for task, s in tasks if ledger.get(task) is None]
-    initargs = (str(index.path), str(qs.path), run_cfg.search_threshold.text, run_cfg.edit_rules,
-                engine, str(out))
+    initargs = (str(index.path), str(qs.path), run_cfg.search_threshold.text,
+                qs.edit_table(run_cfg.edit_rules), engine, str(out))
     stage = run_staged(out, ledger, "search", tasks, todo, _search_shard, workers, _init_search,
                        initargs, log, FaultCounter())
 

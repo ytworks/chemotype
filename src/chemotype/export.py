@@ -119,23 +119,31 @@ def _windows(member_counts: list[int], budget: int):
         yield window
 
 
-def _index_rows(index: Index, shards: dict, hits: dict, window: list) -> pa.Table:
-    """Catalog rows of one window, in output order, with a ``_hit`` column."""
-    ids, hit_pos = [], []
-    for pos, start, stop in window:
-        shard_id = hits["shard_id"][pos]
-        shard = shards.get(shard_id)
-        if shard is None:
-            shard = shards[shard_id] = index.open_shard(shard_id)
-        members = shard.members_of(hits["local_id"][pos])
-        if len(members) != hits["member_count"][pos]:
-            raise ScafError("INDEX_CORRUPT",
-                            f"scaffold {hits['target_key'][pos]!r} has {len(members)} members in the "
-                            f"index but the run recorded {hits['member_count'][pos]}",
-                            hint="The index is not the one this run searched.")
-        ids.append(np.asarray(members[start:stop], dtype=np.int64))
-        hit_pos.append(np.full(stop - start, pos, dtype=np.int64))
-    ids, hit_pos = np.concatenate(ids), np.concatenate(hit_pos)
+def _index_rows(index: Index, hits: dict, window: list) -> pa.Table:
+    """Catalog rows of one window, in output order, with a ``_hit`` column.
+
+    Shards are opened one at a time: a window can touch all 256 of them, and
+    keeping every mapping open would exhaust file descriptors.
+    """
+    pieces: list = [None] * len(window)
+    by_shard: dict[int, list[int]] = {}
+    for w, (pos, _, _) in enumerate(window):
+        by_shard.setdefault(hits["shard_id"][pos], []).append(w)
+    for shard_id in sorted(by_shard):
+        shard = index.open_shard(shard_id)
+        for w in by_shard[shard_id]:
+            pos, start, stop = window[w]
+            members = shard.members_of(hits["local_id"][pos])
+            if len(members) != hits["member_count"][pos]:
+                raise ScafError("INDEX_CORRUPT",
+                                f"scaffold {hits['target_key'][pos]!r} has {len(members)} members in the "
+                                f"index but the run recorded {hits['member_count'][pos]}",
+                                hint="The index is not the one this run searched.")
+            pieces[w] = np.array(members[start:stop], dtype=np.int64)
+        del shard
+    ids = np.concatenate(pieces)
+    hit_pos = np.concatenate([np.full(len(piece), window[w][0], dtype=np.int64)
+                              for w, piece in enumerate(pieces)])
     order = np.argsort(ids, kind="stable")
     rows = index.catalog_rows(ids[order])
     inverse = np.empty(len(order), dtype=np.int64)
@@ -230,14 +238,13 @@ def _export_compounds(run: Path, mf: dict, hits_table: pa.Table, group_ids: list
             state["sink"].write(piece)
             offset += piece.num_rows
 
-    shards: dict = {}
     wanted = set(group_ids)
     selected = [i for i, g in enumerate(hits["group_id"]) if g in wanted]
     sub = {name: [col[i] for i in selected] for name, col in hits.items()}
     done_rows = 0
     total = sum(sub["member_count"])
     for window in _windows(sub["member_count"], WINDOW_ROWS):
-        rows = _index_rows(index, shards, sub, window) if mode == "search" else _scan_rows(run, sub, window)
+        rows = _index_rows(index, sub, window) if mode == "search" else _scan_rows(run, sub, window)
         hit_pos = rows["_hit"].to_numpy()
         columns = {"group_id": pa.array([sub["group_id"][p] for p in hit_pos], pa.string()),
                    "row_id": rows["row_id"], "source_id": rows["source_id"],
