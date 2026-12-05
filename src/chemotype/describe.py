@@ -103,13 +103,16 @@ TABLES = {
                     "compound_count": "uint64, external input rows; a row can count in several groups"},
     },
     "run/hit_index.arrow": {
-        "row": "scan runs only: how many hit rows of a scaffold each chunk holds (lets export read exact row ranges)",
+        "row": "scan runs only: the row range of a scaffold inside one hit_rows chunk file "
+               "(lets export read exactly the rows it needs)",
         "order": ["kind_code", "target_key", "chunk_id"],
         "columns": {"kind_code": "uint8, 0 = ACYCLIC, 1 = RING", "target_key": "string",
-                    "chunk_id": "uint32", "row_count": "uint64"},
+                    "chunk_id": "uint32", "row_start": "uint64, first row of the scaffold in that file",
+                    "row_count": "uint64"},
     },
     "run/hit_rows/chunk-NNNNNN.parquet": {
         "row": "scan runs only: one external row whose scaffold was adopted by at least one group",
+        "order": ["kind", "target_key", "row_id"],
         "columns": {"row_id": "uint64", "source_id": "string", "vendor_id": "string",
                     "original_smiles": "string", "kind": "string", "target_key": "string"},
     },
@@ -181,11 +184,15 @@ def describe(commands: list[dict]) -> dict:
             "exit_status": "0 on success, otherwise the status of the error code",
             "interaction": "none; nothing is overwritten without --force",
             "force": "--force deletes an output directory only if it identifies itself as scaf's (manifest or "
-                     "state file carrying tool = scaf) and holds nothing scaf did not create; otherwise "
-                     "OUTPUT_EXISTS. An export is replaced only file by file, from its own record.",
-            "inputs_are_snapshots": "every TSV chunk is checked against the SHA-256 taken when the run was "
-                                    "planned, Parquet files against size/mtime per read and SHA-256 before "
-                                    "publishing; a file that changes mid-run ends in CHECKSUM_CHANGED",
+                     "state file carrying tool = scaf) and holds nothing scaf did not create, at any depth "
+                     "(error.details.foreign_entries lists what is in the way); otherwise OUTPUT_EXISTS. "
+                     "An export is written to a staging directory and replaces the previous one, file by "
+                     "file from its own record, only after it is complete.",
+            "inputs_are_snapshots": "every chunk is checked against a SHA-256 taken when the run was planned "
+                                    "(bytes of a TSV chunk, decoded values of a Parquet row group) before "
+                                    "anything is written for it; a file that changes during planning or "
+                                    "mid-run ends in CHECKSUM_CHANGED, and after restoring it the same "
+                                    "command resumes from verified chunks only",
             "identity": "index_digest and run_id cover file contents plus the catalog definition (column "
                         "mapping, per-file constants) and the chemistry settings",
             "resume": "rerunning an interrupted build/search/scan with identical inputs and settings "

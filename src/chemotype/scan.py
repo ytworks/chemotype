@@ -265,14 +265,17 @@ def _scan_chunk(payload: dict) -> dict:
     if part_rows:
         outputs.append(f"_parts/{name}.hits.parquet")
         manifest.write_parquet_atomic(runs.part_table(part_rows), out / outputs[-1])
-        hit_rows.sort(key=lambda r: r[0])
+        # Rows of one scaffold are contiguous (ordered by kind, key, row_id) and the file is
+        # written in small row groups: an export can then read exactly the row range it
+        # needs, however large the chunk is (a Parquet input row group is one chunk).
+        hit_rows.sort(key=lambda r: (chem.KIND_CODE[r[4]], r[5].encode("utf-8"), r[0]))
         cols6 = list(zip(*hit_rows))
         outputs.append(f"hit_rows/{name}.parquet")
         manifest.write_parquet_atomic(pa.table({
             "row_id": pa.array(cols6[0], pa.uint64()), "source_id": pa.array(cols6[1], pa.string()),
             "vendor_id": pa.array(cols6[2], pa.string()), "original_smiles": pa.array(cols6[3], pa.string()),
             "kind": pa.array(cols6[4], pa.string()), "target_key": pa.array(cols6[5], pa.string()),
-        }), out / outputs[-1])
+        }), out / outputs[-1], row_group_size=runs.HIT_ROWS_GROUP)
     if edit_rows:
         outputs.append(f"_parts/{name}.edits.parquet")
         manifest.write_parquet_atomic(runs.edit_part_table(edit_rows), out / outputs[-1])
@@ -325,7 +328,6 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
     t_plan = time.monotonic()
     stage = run_staged(out, ledger, "scan", tasks, io_tables.iter_payloads(plan, done), _scan_chunk,
                        workers, _init_scan, initargs, log, FaultCounter())
-    io_tables.verify_unhashed_inputs(plan)
     t_scan = time.monotonic()
 
     hit_parts, edit_parts, indexed, chunk_files = [], [], [], []

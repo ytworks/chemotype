@@ -24,6 +24,7 @@ GROUP_HITS = "group_hits.parquet"
 EDIT_EVIDENCE = "edit_evidence.parquet"
 GROUP_COUNTS = "group_counts.parquet"
 HIT_INDEX = "hit_index.arrow"
+HIT_ROWS_GROUP = 65536      # rows per Parquet row group in hit_rows files: the unit an export decodes
 
 PART_SCHEMA = pa.schema([
     ("group_index", pa.uint32()), ("kind_code", pa.uint8()), ("target_key", pa.binary()),
@@ -59,19 +60,21 @@ def _reason_text(bits: int) -> str:
 
 
 def write_hit_index(out: Path, parts: list[tuple[int, Path]]) -> None:
-    """Scan runs: how many hit rows of each scaffold every chunk holds.
+    """Scan runs: where the hit rows of each scaffold are.
 
-    Rows of one scaffold are spread over the ``hit_rows/chunk-*.parquet`` files in
-    ascending row order. With this table an export can read exactly the chunks and
-    row ranges it needs instead of all rows of the scaffold. Sorted by
-    (kind, target_key, chunk_id); written as a memory-mappable Arrow file.
+    A ``hit_rows/chunk-*.parquet`` file holds the hit rows of one chunk ordered by
+    (kind, target_key, row_id), so the rows of a scaffold are one contiguous range
+    of it. This table gives, per scaffold and chunk, that range (``row_start``,
+    ``row_count``). An export reads exactly the ranges it needs instead of all rows
+    of the scaffold or of the chunk. Sorted by (kind, target_key, chunk_id); written
+    as a memory-mappable Arrow file.
     """
     tables = []
     for chunk_id, path in parts:
         table = pq.read_table(path, columns=["kind_code", "target_key", "member_count"])
         tables.append(table.append_column("chunk_id", pa.array(np.full(table.num_rows, chunk_id, dtype=np.uint32))))
-    schema = pa.schema([("kind_code", pa.uint8()), ("target_key", pa.string()),
-                        ("chunk_id", pa.uint32()), ("row_count", pa.uint64())])
+    schema = pa.schema([("kind_code", pa.uint8()), ("target_key", pa.string()), ("chunk_id", pa.uint32()),
+                        ("row_start", pa.uint64()), ("row_count", pa.uint64())])
     if not tables:
         manifest.write_arrow_atomic(schema.empty_table(), out / HIT_INDEX)
         return
@@ -80,12 +83,22 @@ def write_hit_index(out: Path, parts: list[tuple[int, Path]]) -> None:
         .aggregate([("member_count", "min"), ("member_count", "max")])
     if not pc.all(pc.equal(merged["member_count_min"], merged["member_count_max"])).as_py():
         raise ScafError("INTERNAL", "a chunk reports two different row counts for one scaffold")
+    # Position inside the chunk file: running total in the file's own order (kind, key).
+    merged = merged.take(pc.sort_indices(merged, sort_keys=[
+        ("chunk_id", "ascending"), ("kind_code", "ascending"), ("target_key", "ascending")])).combine_chunks()
+    counts = merged["member_count_min"].to_numpy().astype(np.int64)
+    chunk = merged["chunk_id"].to_numpy()
+    total = np.cumsum(counts) - counts
+    first = np.concatenate(([True], chunk[1:] != chunk[:-1]))
+    start = total - np.maximum.accumulate(np.where(first, total, 0))
+    merged = merged.append_column("row_start", pa.array(start.astype(np.uint64)))
     merged = merged.take(pc.sort_indices(merged, sort_keys=[
         ("kind_code", "ascending"), ("target_key", "ascending"), ("chunk_id", "ascending")]))
     manifest.write_arrow_atomic(pa.table({
         "kind_code": merged["kind_code"],
         "target_key": merged["target_key"].cast(pa.string()),
         "chunk_id": merged["chunk_id"],
+        "row_start": merged["row_start"],
         "row_count": merged["member_count_min"],
     }).cast(schema).combine_chunks(), out / HIT_INDEX)
 
@@ -105,6 +118,7 @@ class HitIndex:
         self.key = table["target_key"].chunk(0) if self.n else None
         self.chunk = table["chunk_id"].to_numpy() if self.n else np.zeros(0, dtype=np.uint32)
         self.count = table["row_count"].to_numpy().astype(np.int64) if self.n else np.zeros(0, dtype=np.int64)
+        self.start = table["row_start"].to_numpy().astype(np.int64) if self.n else np.zeros(0, dtype=np.int64)
 
     def _bound(self, want: tuple[int, bytes], upper: bool) -> int:
         lo, hi = 0, self.n
@@ -117,11 +131,11 @@ class HitIndex:
                 hi = mid
         return lo
 
-    def chunks_of(self, kind: str, key: str) -> tuple[np.ndarray, np.ndarray]:
-        """(chunk ids ascending, hit rows of this scaffold in each)."""
+    def chunks_of(self, kind: str, key: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(chunk ids ascending, hit rows of this scaffold in each, its first row in each file)."""
         want = (chem.KIND_CODE[kind], key.encode("utf-8"))
         start, stop = self._bound(want, False), self._bound(want, True)
-        return self.chunk[start:stop], self.count[start:stop]
+        return self.chunk[start:stop], self.count[start:stop], self.start[start:stop]
 
 
 def finish_run(out: Path, qs: QuerySet, run_id: str, hit_parts: list[Path], edit_parts: list[Path],

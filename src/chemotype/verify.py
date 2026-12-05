@@ -287,13 +287,14 @@ def _verify_run(path: Path, mf: dict, deep: bool, index_path, checks: _Checks) -
         # --deep the hit row files must contain exactly what the index says.
         hit_index = runs.HitIndex(path)
         index_rows: dict[tuple[str, str], int] = {}
-        per_chunk: dict[tuple[int, str, str], int] = {}
-        for code, k, chunk_id, count in zip(hit_index.kind.tolist(),
-                                            hit_index.key.to_pylist() if hit_index.n else [],
-                                            hit_index.chunk.tolist(), hit_index.count.tolist()):
+        per_chunk: dict[tuple[int, str, str], tuple[int, int]] = {}      # -> (first row in file, rows)
+        for code, k, chunk_id, start, count in zip(hit_index.kind.tolist(),
+                                                   hit_index.key.to_pylist() if hit_index.n else [],
+                                                   hit_index.chunk.tolist(), hit_index.start.tolist(),
+                                                   hit_index.count.tolist()):
             name = chem.KINDS[code]
             index_rows[(name, k)] = index_rows.get((name, k), 0) + count
-            per_chunk[(chunk_id, name, k)] = count
+            per_chunk[(chunk_id, name, k)] = (start, count)
         expected = {}
         for k, t, m in zip(kind, key, members):
             expected[(k, t)] = int(m)                # the same scaffold has the same rows in every group
@@ -303,25 +304,34 @@ def _verify_run(path: Path, mf: dict, deep: bool, index_path, checks: _Checks) -
                    f"the hit index; {len(set(index_rows) - set(expected))} indexed scaffolds have no hit",
                    scaffolds=len(expected), hit_rows=int(sum(index_rows.values())))
         if deep:
-            actual: dict[tuple[int, str, str], int] = {}
-            total, unique_ids = 0, True
+            # Every hit row file must hold exactly the ranges the index describes: rows of a
+            # scaffold contiguous, scaffolds in (kind, key) order, row ids ascending within one.
+            actual: dict[tuple[int, str, str], tuple[int, int]] = {}
+            total, well_formed, all_ids = 0, True, []
             for chunk in mf.get("chunks", []):
                 f = path / "hit_rows" / f"chunk-{chunk['chunk_id']:06d}.parquet"
                 if not f.exists():
                     continue
                 t = pq.read_table(f, columns=["row_id", "kind", "target_key"])
-                ids = t["row_id"].to_numpy()
+                ids = t["row_id"].to_numpy().astype(np.int64)
+                kinds_here, keys_here = t["kind"].to_pylist(), t["target_key"].to_pylist()
                 total += len(ids)
+                all_ids.append(ids)
                 lo, hi = chunk["row_start"], chunk["row_start"] + chunk["n_rows"]
-                if len(ids) and (len(np.unique(ids)) != len(ids) or ids.min() < lo or ids.max() >= hi
-                                 or (np.diff(ids.astype(np.int64)) <= 0).any()):
-                    unique_ids = False
-                for k, tk in zip(t["kind"].to_pylist(), t["target_key"].to_pylist()):
-                    slot = (chunk["chunk_id"], k, tk)
-                    actual[slot] = actual.get(slot, 0) + 1
-            checks.add("hit_rows_match_index", actual == per_chunk and unique_ids,
-                       "" if actual == per_chunk and unique_ids else
-                       "hit row files do not contain what the hit index describes", hit_rows=total)
+                if len(ids) and (ids.min() < lo or ids.max() >= hi):
+                    well_formed = False
+                order = [(chem.KIND_CODE[k], tk.encode("utf-8"), int(i)) for k, tk, i in zip(kinds_here, keys_here, ids)]
+                if any(a >= b for a, b in zip(order, order[1:])):
+                    well_formed = False
+                begin = 0
+                for i in range(1, len(order) + 1):
+                    if i == len(order) or order[i][:2] != order[begin][:2]:
+                        actual[(chunk["chunk_id"], kinds_here[begin], keys_here[begin])] = (begin, i - begin)
+                        begin = i
+            ids = np.concatenate(all_ids) if all_ids else np.zeros(0, dtype=np.int64)
+            ok = actual == per_chunk and well_formed and len(np.unique(ids)) == len(ids)
+            checks.add("hit_rows_match_index", ok,
+                       "" if ok else "hit row files do not contain what the hit index describes", hit_rows=total)
         else:
             checks.skip("hit_rows_match_index", "needs --deep")
         _chunk_file_checksums(checks, path, mf, deep)

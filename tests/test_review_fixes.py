@@ -275,9 +275,10 @@ def test_input_replaced_between_planning_and_reading(capsys, tmp_path, monkeypat
     # With the changed file in place the interrupted run is not continued ...
     res = scaf(capsys, *argv, expect_ok=False)
     assert res["error"]["code"] == "CHECKSUM_CHANGED"
-    # ... and after restoring the original, nothing of the replaced content is in the result.
+    # ... and after restoring the original, the same command (no --force) finishes with
+    # nothing of the replaced content in the result.
     write(original)
-    done = scaf(capsys, *argv, "--force") if kind == "parquet" else scaf(capsys, *argv)
+    done = scaf(capsys, *argv)
     if command == "build":
         rows = {r["original_smiles"] for f in (out / "catalog_rows").glob("*.parquet")
                 for r in pq.read_table(f).to_pylist()}
@@ -459,18 +460,43 @@ def test_idle_needs_no_process_low_memory_and_no_load():
     assert gpuinfo.select_devices("0", 1, devices) == [0]                         # explicit choice is honoured
 
 
-def test_a_device_this_process_already_uses_is_not_somebody_elses(monkeypatch):
-    nvml = [{"name": "X", "uuid": f"GPU-{i}", "memory_total_mb": 98304, "memory_used_mb": used,
-             "utilization_percent": 0, "compute_processes": processes}
-            for i, (used, processes) in enumerate([(5000, None), (5000, None), (5000, 1)])]
-    monkeypatch.setattr(gpuinfo, "_nvml_devices", lambda: nvml)
+def _nvml(used_mb, utilization=0, processes=None, n=1):
+    return [{"name": "X", "uuid": f"GPU-{i}", "memory_total_mb": 98304, "memory_used_mb": used_mb,
+             "utilization_percent": utilization, "compute_processes": processes} for i in range(n)]
+
+
+def test_a_device_this_process_uses_counts_only_its_own_footprint(monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-    monkeypatch.setattr(gpuinfo, "_HELD", {1, 2})
-    devices = gpuinfo.visible_devices()
-    assert [d["idle"] for d in devices] == [False, True, False]     # 2 has a foreign process NVML can see
-    assert devices[1]["held_by_this_process"] is True
-    assert gpuinfo.select_devices("auto", 2, devices) == [1]
+    monkeypatch.setattr(gpuinfo, "HELD_SETTLE_S", 0.2)
+    monkeypatch.setattr(gpuinfo, "HELD_POLL_S", 0.05)
+    own_pool = 300 << 20
+    monkeypatch.setattr(gpuinfo, "_HELD", {0: lambda: own_pool})
+
+    def state(**kw):
+        monkeypatch.setattr(gpuinfo, "_nvml_devices", lambda: _nvml(**kw))
+        return gpuinfo.visible_devices()[0]
+
+    # Baseline + our context + our pool: still ours.
+    mine = state(used_mb=635 + 600 + 300)
+    assert mine["idle"] is True and mine["held_by_this_process"] is True
+    assert gpuinfo.select_devices("auto", 1) == [0]
+    # The reviewer's case: 16 GiB in use and 100% utilization that this process cannot account for.
+    loaded = state(used_mb=16 * 1024, utilization=100)
+    assert loaded["idle"] is False
+    assert "beyond this process's own" in loaded["busy_reason"] and "utilization" in loaded["busy_reason"]
+    with pytest.raises(ScafError) as err:
+        gpuinfo.select_devices("auto", 1)
+    assert err.value.code == "GPU_UNAVAILABLE"
+    # Memory alone, or load alone, is enough.
+    assert state(used_mb=16 * 1024)["idle"] is False
+    assert state(used_mb=635 + 600, utilization=100)["idle"] is False
+    # A foreign process that NVML can see is decisive even when the numbers are small.
+    assert state(used_mb=1200, processes=1)["idle"] is False
+    # Our own last kernel draining from the utilization average is waited out.
+    samples = iter([60, 30, 0, 0, 0, 0])
+    monkeypatch.setattr(gpuinfo, "_nvml_devices", lambda: _nvml(used_mb=1400, utilization=next(samples)))
+    assert gpuinfo.visible_devices()[0]["idle"] is True
 
 
 # ---- 12. MIG devices in CUDA_VISIBLE_DEVICES ---------------------------------------------------
@@ -491,3 +517,299 @@ def test_mig_devices_are_enumerated_by_cuda(monkeypatch):
     devices = gpuinfo.visible_devices()
     assert len(devices) == 1 and devices[0]["index"] == 0 and devices[0]["memory_total_mb"] == 24000
     assert gpuinfo.select_devices("0", 1) == [0] and gpuinfo.select_devices("auto", 1) == [0]
+
+
+# ================================ second review round ===========================================
+
+# ---- A. --force and private files below the top level -----------------------------------------
+
+def test_force_refuses_private_files_inside_scaf_subdirectories(capsys, tmp_path, monkeypatch, queries):
+    catalog = simple_catalog(tmp_path)
+    index = tmp_path / "index"
+    argv = ["build", "--catalog", catalog, "--workers", 1, "--out", index]
+    scaf(capsys, *argv)
+    shard = sorted((index / "shards").iterdir())[0]
+    before = (index / "manifest.json").read_bytes()
+
+    def expect_refusal(rel, make):
+        make(index / rel)
+        res = scaf(capsys, *argv, "--force", expect_ok=False)
+        assert res["error"]["code"] == "OUTPUT_EXISTS", rel
+        assert res["error"]["details"]["foreign_entries"] == [rel]
+        assert (index / rel).exists() or (index / rel).is_symlink()
+        assert (index / "manifest.json").read_bytes() == before          # nothing was deleted
+        target = index / rel
+        if target.is_dir() and not target.is_symlink():
+            import shutil
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+
+    text = lambda path: path.write_text("my notes")
+    expect_refusal("catalog_rows/notes.txt", text)                        # the reviewer's case
+    expect_refusal(f"shards/{shard.name}/notes.txt", text)
+    expect_refusal("_tasks/readme.md", text)
+    expect_refusal("shards/README", text)
+    expect_refusal("shards/zz", lambda path: (path.mkdir(), (path / "fp.bin").write_bytes(b"x")))
+    expect_refusal("catalog_rows/sub", lambda path: path.mkdir())
+    # a file named like scaf's own but not listed in the manifest
+    expect_refusal("catalog_rows/chunk-000777.parquet",
+                   lambda path: path.write_bytes((index / "catalog_rows" / "chunk-000000.parquet").read_bytes()))
+    expect_refusal("catalog_rows/link.parquet", lambda path: path.symlink_to(tmp_path / "ext.tsv"))
+    assert scaf(capsys, *argv, "--force")["resumed"] is False              # clean again: allowed
+
+    # The same holds for an interrupted (unpublished) run and for a scan run.
+    rows = [["x", f"V{i}", "Oc1ccccc1"] for i in range(6)]
+    write_tsv(tmp_path / "ext.tsv", ["source_id", "vendor_id", "smiles"], rows)
+    monkeypatch.setenv(parallel.FAULT_ENV, "1")
+    scaf(capsys, *argv, "--chunk-rows", 2, "--force", expect_ok=False)
+    monkeypatch.delenv(parallel.FAULT_ENV)
+    (index / "spill" / "notes.txt").write_text("mine")
+    res = scaf(capsys, *argv, "--chunk-rows", 2, "--force", expect_ok=False)
+    assert res["error"]["code"] == "OUTPUT_EXISTS" and res["error"]["details"]["foreign_entries"] == ["spill/notes.txt"]
+    (index / "spill" / "notes.txt").unlink()
+    scaf(capsys, *argv, "--chunk-rows", 2, "--force")
+    run = tmp_path / "run"
+    scan = ["scan", "--queries", queries, "--catalog", catalog, "--workers", 1, "--out", run]
+    scaf(capsys, *scan)
+    (run / "hit_rows" / "notes.txt").write_text("mine")
+    res = scaf(capsys, *scan, "--force", expect_ok=False)
+    assert res["error"]["code"] == "OUTPUT_EXISTS" and res["error"]["details"]["foreign_entries"] == ["hit_rows/notes.txt"]
+    assert (run / "hit_rows" / "notes.txt").read_text() == "mine"
+
+
+# ---- B/C. the file changes during planning, or between verified and unverified chunks ----------
+
+def _three_group_input(tmp_path, kind):
+    name = {"tsv": "ext.tsv", "gzip": "ext.tsv.gz", "parquet": "ext.parquet"}[kind]
+    path = tmp_path / name
+
+    def write(smiles):
+        rows = [["x", f"V{i}", smiles] for i in range(6)]
+        if kind == "parquet":
+            pq.write_table(pa.table({"source_id": [r[0] for r in rows], "vendor_id": [r[1] for r in rows],
+                                     "smiles": [r[2] for r in rows]}), path, row_group_size=2)
+        else:
+            text = "source_id\tvendor_id\tsmiles\n" + "".join("\t".join(r) + "\n" for r in rows)
+            if kind == "gzip":
+                with gzip.GzipFile(path, "wb", mtime=0) as f:
+                    f.write(text.encode())
+            else:
+                path.write_text(text)
+
+    write_catalog(tmp_path / "catalog.json", [{"path": name}])
+    return path, write
+
+
+def _stored_smiles(out, command):
+    sub = "catalog_rows" if command == "build" else "hit_rows"
+    return sorted(r["original_smiles"] for f in (out / sub).glob("*.parquet") for r in pq.read_table(f).to_pylist())
+
+
+@pytest.mark.parametrize("command", ["build", "scan"])
+@pytest.mark.parametrize("kind", ["gzip", "parquet"])
+def test_file_replaced_during_planning_is_refused(capsys, tmp_path, monkeypatch, command, kind):
+    """Between hashing the file and reading it a second time (decompressing, decoding)."""
+    write_tsv(tmp_path / "seeds.tsv", ["seed_id", "smiles"], [["S1", "CCC"], ["S2", "CCN"]])
+    scaf(capsys, "cluster", "--seeds", tmp_path / "seeds.tsv", "--out", tmp_path / "q")
+    path, write = _three_group_input(tmp_path, kind)
+    write("CCC")
+    assert len(path.read_bytes()) > 0
+    size = path.stat().st_size
+    out = tmp_path / "out"
+    argv = [command, "--catalog", tmp_path / "catalog.json", "--chunk-rows", 2, "--workers", 1, "--out", out]
+    if command == "scan":
+        argv += ["--queries", tmp_path / "q"]
+
+    target, attribute = (io_tables.gzip, "open") if kind == "gzip" else (io_tables.pq, "ParquetFile")
+    real = getattr(target, attribute)
+    swapped = []
+
+    def swap_then_open(*args, **kwargs):
+        if not swapped:
+            swapped.append(True)
+            write("CCN")                                  # same size, other content
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(target, attribute, swap_then_open)
+    res = scaf(capsys, *argv, expect_ok=False)
+    monkeypatch.undo()
+    assert swapped and path.stat().st_size == size
+    assert res["error"]["code"] == "CHECKSUM_CHANGED" and "planned" in res["error"]["message"]
+    assert not (out / "manifest.json").exists()
+    write("CCC")
+    done = scaf(capsys, *argv)                            # restored: the same command, no --force
+    assert set(_stored_smiles(out, command)) == {"CCC"}
+    assert scaf(capsys, "verify", out, "--deep")["failed"] == 0
+    sha = json.loads((out / "manifest.json").read_text())["inputs"][0]["sha256"]
+    import hashlib
+    assert sha == hashlib.sha256(path.read_bytes()).hexdigest() and done["ok"]
+
+
+@pytest.mark.parametrize("command", ["build", "scan"])
+@pytest.mark.parametrize("kind", ["tsv", "gzip", "parquet"])
+def test_resume_after_a_mid_run_replacement_keeps_only_verified_chunks(capsys, tmp_path, monkeypatch, command, kind):
+    """One chunk is finished from the original file, then the file is replaced, detected, restored.
+
+    The rerun (without --force) must reuse the verified chunk and contain no replaced row.
+    """
+    write_tsv(tmp_path / "seeds.tsv", ["seed_id", "smiles"], [["S1", "CCC"], ["S2", "CCN"]])
+    scaf(capsys, "cluster", "--seeds", tmp_path / "seeds.tsv", "--out", tmp_path / "q")
+    path, write = _three_group_input(tmp_path, kind)
+    write("CCC")
+    out = tmp_path / "out"
+    argv = [command, "--catalog", tmp_path / "catalog.json", "--chunk-rows", 2, "--workers", 1, "--out", out]
+    if command == "scan":
+        argv += ["--queries", tmp_path / "q"]
+    swap_after = 2 if command == "scan" else 1            # scan also reads chunk 0 once as a sample
+    real = io_tables.read_payload
+    calls = []
+
+    def read_then_swap(payload, logical):
+        result = real(payload, logical)
+        calls.append(payload["chunk_id"])
+        if len(calls) == swap_after:
+            write("CCN")
+        return result
+
+    def stream_then_differ(payload, logical):
+        # gzip chunks reach the worker as bytes already read from the stream, so the
+        # replacement shows up as a payload that no longer has the planned content.
+        calls.append(payload["chunk_id"])
+        if len(calls) > swap_after and "data" in payload:
+            payload = {**payload, "data": payload["data"].replace(b"CCC", b"CCN")}
+        return real(payload, logical)
+
+    monkeypatch.setattr(io_tables, "read_payload", stream_then_differ if kind == "gzip" else read_then_swap)
+    res = scaf(capsys, *argv, expect_ok=False)
+    monkeypatch.undo()
+    assert res["error"]["code"] == "CHECKSUM_CHANGED"
+    assert not (out / "manifest.json").exists()
+    finished = sorted(p.name for p in (out / "_tasks").glob("*.json"))
+    assert len(finished) == 1                             # only the chunk read from the original file
+    write("CCC")
+    done = scaf(capsys, *argv)                            # no --force
+    assert done["resumed"] is True and done["tasks_reused"] == 1
+    assert set(_stored_smiles(out, command)) == {"CCC"} and len(_stored_smiles(out, command)) == 6
+    assert scaf(capsys, "verify", out, "--deep")["failed"] == 0
+
+
+# ---- D. one huge row group must not be decoded for a small window -------------------------------
+
+def test_scan_export_decodes_only_the_row_groups_it_needs(capsys, tmp_path, monkeypatch, queries):
+    from chemotype import runs
+    n = 20100
+    smiles = ["Cc1ccccc1" if i % 2 else "CCc1ccccc1" for i in range(n)]
+    pq.write_table(pa.table({"source_id": ["p"] * n, "vendor_id": [f"V{i}" for i in range(n)], "smiles": smiles}),
+                   tmp_path / "ext.parquet", row_group_size=n)                # one input row group = one chunk
+    write_catalog(tmp_path / "catalog.json", [{"path": "ext.parquet"}])
+    monkeypatch.setattr(runs, "HIT_ROWS_GROUP", 1000)
+    # --chunk-rows above the row group size keeps it one chunk: the case of one huge chunk file
+    scaf(capsys, "scan", "--queries", queries, "--catalog", tmp_path / "catalog.json", "--workers", 1,
+         "--chunk-rows", 1000000, "--out", tmp_path / "scan")
+    hit_file = tmp_path / "scan" / "hit_rows" / "chunk-000000.parquet"
+    meta = pq.ParquetFile(hit_file).metadata
+    assert meta.num_rows == n and meta.num_row_groups == 21
+
+    monkeypatch.setattr(export, "WINDOW_ROWS", 100)
+    decoded, per_window = [], []
+    real_read = pq.ParquetFile.read_row_group
+
+    def counting(self, i, *args, **kwargs):
+        table = real_read(self, i, *args, **kwargs)
+        decoded.append(table.num_rows)
+        return table
+
+    real_scan_rows = export._scan_rows
+
+    def window_spy(*args, **kwargs):
+        start = len(decoded)
+        table = real_scan_rows(*args, **kwargs)
+        per_window.append(sum(decoded[start:]))
+        return table
+
+    def no_whole_file(*args, **kwargs):
+        raise AssertionError("a hit row file was read whole")
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", counting)
+    monkeypatch.setattr(export, "_scan_rows", window_spy)
+    monkeypatch.setattr(export.pq, "read_table", lambda source, *a, **k: no_whole_file()
+                        if "hit_rows" in str(source) else real_read_table(source, *a, **k))
+    exp = scaf(capsys, "export", "--run", tmp_path / "scan", "--out", tmp_path / "got")
+    monkeypatch.undo()
+    assert exp["rows_written"] == n and len(per_window) == 201
+    assert max(per_window) <= 2000                         # at most two 1000-row groups per 100-row window
+    got = pa.concat_tables([pq.read_table(tmp_path / "got" / f["file"]) for f in exp["files"] if f["rows"]])
+    assert got["row_id"].to_pylist() == list(range(n))
+    assert got["vendor_id"].to_pylist() == [f"V{i}" for i in range(n)]
+    assert scaf(capsys, "verify", tmp_path / "scan", "--deep")["failed"] == 0
+
+
+real_read_table = pq.read_table
+
+
+# ---- F. export --force must not destroy the previous export when it cannot produce a new one ----
+
+def test_failed_export_force_leaves_the_previous_export_intact(capsys, tmp_path, monkeypatch, queries):
+    catalog = simple_catalog(tmp_path)
+    scaf(capsys, "build", "--catalog", catalog, "--workers", 1, "--out", tmp_path / "index")
+    run = tmp_path / "run"
+    scaf(capsys, "search", "--queries", queries, "--index", tmp_path / "index", "--workers", 1, "--out", run)
+    out = tmp_path / "hits"
+    scaf(capsys, "export", "--run", run, "--out", out)
+
+    def snapshot():
+        return {p.name: p.read_bytes() for p in sorted(out.iterdir())}
+
+    before = snapshot()
+    assert len(before) == 4                                # three groups and export.json
+
+    # a failure in the middle of writing
+    def boom(*args, **kwargs):
+        raise ScafError("INDEX_CORRUPT", "simulated failure while expanding")
+
+    monkeypatch.setattr(export, "_index_rows", boom)
+    res = scaf(capsys, "export", "--run", run, "--out", out, "--force", expect_ok=False)
+    monkeypatch.undo()
+    assert res["error"]["code"] == "INDEX_CORRUPT" and snapshot() == before
+
+    # the reviewer's case: the hit table itself is unreadable
+    good = (run / "group_hits.parquet").read_bytes()
+    (run / "group_hits.parquet").write_bytes(b"this is not parquet")
+    for level in ("compounds", "scaffolds"):
+        res = scaf(capsys, "export", "--run", run, "--level", level, "--out", out, "--force", expect_ok=False)
+        assert res["error"]["code"] == "INDEX_CORRUPT" and snapshot() == before, level
+    counts = scaf(capsys, "export", "--run", run, "--level", "groups", "--out", tmp_path / "counts")
+    assert counts["rows_written"] == 3                     # counts still do not need the hit table
+    (run / "group_hits.parquet").write_bytes(good)
+
+    # a leftover staging directory of a killed export does not block the next one
+    (out / export.STAGING).mkdir()
+    (out / export.STAGING / "G0001.parquet").write_bytes(b"partial")
+    done = scaf(capsys, "export", "--run", run, "--level", "scaffolds", "--out", out, "--force")
+    assert sorted(p.name for p in out.iterdir()) == ["export.json", "scaffolds.parquet"] and done["rows_written"] == 2
+
+
+def test_a_large_parquet_row_group_is_split_into_chunks(capsys, tmp_path, queries):
+    n = 2500
+    smiles = [("Oc1ccccc1", "CCc1ccccc1", "CCO", "c1cc", None)[i % 5] for i in range(n)]
+    pq.write_table(pa.table({"source_id": ["p"] * n, "vendor_id": list(range(n)), "smiles": smiles}),
+                   tmp_path / "ext.parquet", row_group_size=n)                # a single row group
+    write_catalog(tmp_path / "catalog.json", [{"path": "ext.parquet"}])
+    built = scaf(capsys, "build", "--catalog", tmp_path / "catalog.json", "--chunk-rows", 400, "--workers", 2,
+                 "--out", tmp_path / "index")
+    chunks = json.loads((tmp_path / "index" / "manifest.json").read_text())["chunks"]
+    assert [c["n_rows"] for c in chunks] == [400] * 6 + [100] and built["input_rows"] == n
+    assert built["rejected_by_reason"]["PARSE_ERROR"] == 500 and built["rejected_by_reason"]["EMPTY"] == 500
+    rows = [r for f in sorted((tmp_path / "index" / "catalog_rows").glob("*.parquet"))
+            for r in pq.read_table(f).to_pylist()]
+    assert [r["row_id"] for r in rows] == list(range(n)) and [r["vendor_id"] for r in rows] == [str(i) for i in range(n)]
+    assert [r["original_smiles"] for r in rows] == smiles and [r["input_row"] for r in rows] == list(range(1, n + 1))
+    scaf(capsys, "search", "--queries", queries, "--index", tmp_path / "index", "--workers", 1, "--out", tmp_path / "s")
+    scaf(capsys, "scan", "--queries", queries, "--catalog", tmp_path / "catalog.json", "--chunk-rows", 300,
+         "--workers", 2, "--out", tmp_path / "c")
+    a = pq.read_table(tmp_path / "s" / "group_hits.parquet").drop_columns(["run_id", "shard_id", "local_id"])
+    b = pq.read_table(tmp_path / "c" / "group_hits.parquet").drop_columns(["run_id", "shard_id", "local_id"])
+    assert a.to_pylist() == b.to_pylist() and sum(a["member_count"].to_pylist()) == 1500
+    for path in ("index", "c"):
+        assert scaf(capsys, "verify", tmp_path / path, "--deep")["failed"] == 0

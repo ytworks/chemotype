@@ -37,8 +37,9 @@ _WORKERS = {"flags": ["--workers"], "type": "int", "default": None,
 _FORCE = {"flags": ["--force"], "type": "flag",
           "help": "Replace an existing output created by scaf instead of failing or resuming."}
 _CHUNK = {"flags": ["--chunk-rows"], "type": "int", "default": None,
-          "help": "Rows per work unit (and per resume unit) for TSV inputs. Default: sized from the "
-                  "input so every worker gets several chunks, between 5000 and 200000."}
+          "help": "Rows per work unit (and per resume unit). Default: sized from the input so every "
+                  "worker gets several chunks, between 5000 and 200000. Parquet row groups larger than "
+                  "this are split."}
 _RUN_CONFIG = {"flags": ["--config"], "type": "path", "default": None,
                "help": "run.yml. Defaults: search_threshold \"0.75\", edit_rules []."}
 _THRESHOLD = {"flags": ["--threshold"], "type": "str", "default": None,

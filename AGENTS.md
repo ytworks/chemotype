@@ -17,10 +17,12 @@ when one is usable).
 - **Exit status**: `0` success, otherwise fixed per error code (table below).
 - **Nothing is interactive.** Existing output is never overwritten unless you pass `--force`.
   `--force` deletes a directory only if it identifies itself as scaf's *and* contains nothing
-  scaf did not create; a stray file inside an output directory makes it refuse
-  (`OUTPUT_EXISTS`, with the names in `error.details.foreign_entries`).
+  scaf did not create, at any depth; a stray file anywhere inside an output directory makes
+  it refuse (`OUTPUT_EXISTS`, with the paths in `error.details.foreign_entries`). A failed
+  `export --force` leaves the previous export untouched.
 - **Inputs are snapshots.** Do not modify an input file while a command is reading it: the
-  command stops with `CHECKSUM_CHANGED` and publishes nothing.
+  command stops with `CHECKSUM_CHANGED` and publishes nothing. Restore the file and rerun the
+  same command; it resumes from the chunks that were verified.
 - **Interrupted `build` / `search` / `scan`** (Ctrl-C, `docker stop`, a full disk, a crash):
   rerun the identical command. It resumes from the finished tasks (`"resumed": true`).
   A directory is usable only once it has a `manifest.json`; `scaf inspect DIR` tells you.
@@ -89,7 +91,9 @@ devices; if none is idle the command fails with `GPU_UNAVAILABLE` (with `auto` e
 uses the CPU instead). A device is idle when no compute process runs on it, its memory use
 is at most 1 GiB and it is not computing. Inside a container NVML cannot see other
 containers' processes, so there only memory and utilization are judged; a foreign job that
-holds under about 400 MiB and is not computing at that moment is not detected. `--gpu-devices 0,1` names
+holds under about 400 MiB and is not computing at that moment is not detected. A device the
+same process already used is judged the same way after subtracting that process's own
+memory. `--gpu-devices 0,1` names
 devices explicitly and is taken as given. Device numbers are positions among the devices
 visible to the process (`CUDA_VISIBLE_DEVICES`, or Docker's `--gpus '"device=6,7"'`).
 `scaf doctor` lists them with their current memory use.

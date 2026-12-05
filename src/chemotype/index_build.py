@@ -277,7 +277,6 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
     done = {cid for task, cid in chunk_tasks if ledger.get(task) is not None}
     stage1 = run_staged(out, ledger, "chunk", chunk_tasks, io_tables.iter_payloads(plan, done),
                         _build_chunk, workers, _init_worker, initargs, log, faults)
-    io_tables.verify_unhashed_inputs(plan)
     timings["normalize_s"] = lap()
     spill_bytes = sum(f.stat().st_size for f in (out / "spill").glob("*.arrow"))
 

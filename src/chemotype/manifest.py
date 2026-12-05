@@ -29,14 +29,27 @@ TASKS = "_tasks"
 TOOL = "scaf"                       # written into every manifest and state file
 ARTIFACTS = ("queries", "index", "run")
 COMMANDS_WITH_STATE = ("cluster", "build", "search", "scan")
-# Everything scaf itself puts at the top level of an output directory. --force refuses
-# to delete a directory that holds anything else.
-OWN_ENTRIES = frozenset({
-    MANIFEST, STATE, TASKS, "_parts", "spill",
+# Everything scaf itself puts into an output directory: names at the top level, and for
+# each subdirectory the exact form of the files inside. --force refuses to delete a
+# directory in which it finds anything else, at any depth.
+OWN_FILES = frozenset({
+    MANIFEST, STATE,
     "query_members.parquet", "query_scaffolds.parquet", "query_edits.parquet", "rejected.parquet",
-    "catalog_rows", "rejected", "shards",
-    "group_hits.parquet", "edit_evidence.parquet", "group_counts.parquet", "hit_rows", "hit_index.arrow",
+    "group_hits.parquet", "edit_evidence.parquet", "group_counts.parquet", "hit_index.arrow",
 })
+_CHUNK_PARQUET = re.compile(r"^chunk-\d{6}\.parquet$")
+OWN_DIRS = {
+    TASKS: re.compile(r"^(chunk-\d{6}|shard-[0-9a-f]{2}|search-[0-9a-f]{2}|scan-chunk-\d{6})\.json$"),
+    "_parts": re.compile(r"^(chunk-\d{6}|[0-9a-f]{2})\.(hits|edits)\.parquet$"),
+    "spill": re.compile(r"^chunk-\d{6}\.arrow$"),
+    "catalog_rows": _CHUNK_PARQUET,
+    "rejected": _CHUNK_PARQUET,
+    "hit_rows": _CHUNK_PARQUET,
+}
+SHARDS_DIR = "shards"
+_SHARD_NAME = re.compile(r"^[0-9a-f]{2}$")
+SHARD_FILE_NAMES = frozenset({"dict.arrow", "fp.bin", "fp_lid.bin", "popstart.bin", "members.bin", "offsets.bin"})
+OWN_ENTRIES = OWN_FILES | frozenset(OWN_DIRS) | {SHARDS_DIR}
 _TMP_NAME = re.compile(r"^\..+\.tmp(-\d+)?$")
 _BLOCK = 1 << 22
 
@@ -74,10 +87,10 @@ def write_json_atomic(path, obj) -> None:
     write_bytes_atomic(path, text.encode("utf-8"))
 
 
-def write_parquet_atomic(table: pa.Table, path) -> None:
+def write_parquet_atomic(table: pa.Table, path, row_group_size: int | None = None) -> None:
     path = Path(path)
     tmp = _tmp_name(path)
-    pq.write_table(table, tmp, compression="zstd", version="2.6")
+    pq.write_table(table, tmp, compression="zstd", version="2.6", row_group_size=row_group_size)
     os.replace(tmp, path)
 
 
@@ -133,20 +146,75 @@ def _read_own(path: Path):
     return data
 
 
+def _registered_files(data: dict | None) -> set[str] | None:
+    """Row and shard files a published manifest accounts for; None if it lists none."""
+    if not data or "chunks" not in data and "shards" not in data:
+        return None
+    files = set()
+    for chunk in data.get("chunks", []):
+        for kind in chunk.get("files", {}):
+            files.add(f"{kind}/chunk-{chunk['chunk_id']:06d}.parquet")
+    for name, entry in data.get("shards", {}).items():
+        files.update(f"{SHARDS_DIR}/{name}/{fname}" for fname in entry.get("files", {}))
+    return files
+
+
 def removable(out: Path) -> tuple[bool, list[str]]:
-    """May --force delete this directory? Returns (it is scaf's, entries that are not).
+    """May --force delete this directory? Returns (it is scaf's, paths that are not).
 
     The directory must identify itself as scaf's: a manifest naming a scaf artifact,
     or the state file of an interrupted scaf command - the mere presence of a file
     called manifest.json proves nothing. And it must hold nothing scaf does not
-    create, so a stray file put next to the outputs is never deleted with them.
+    create, *at any depth*: a stray file next to the outputs, or inside
+    catalog_rows/ or a shard directory, is never deleted with them. In a published
+    artifact the row and shard files must also be the ones its manifest lists.
+    Symbolic links are never scaf's.
     """
     manifest_data = _read_own(out / MANIFEST) if (out / MANIFEST).exists() else None
     state_data = _read_own(out / STATE) if (out / STATE).exists() else None
     own = bool(manifest_data and manifest_data.get("artifact") in ARTIFACTS) or \
         bool(state_data and state_data.get("command") in COMMANDS_WITH_STATE)
-    foreign = sorted(e.name for e in out.iterdir()
-                     if e.name not in OWN_ENTRIES and not _TMP_NAME.match(e.name))
+    registered = _registered_files(manifest_data)
+    foreign: list[str] = []
+
+    def is_plain_file(path: Path) -> bool:
+        return path.is_file() and not path.is_symlink()
+
+    for entry in sorted(out.iterdir(), key=lambda e: e.name):
+        name = entry.name
+        if _TMP_NAME.match(name) and is_plain_file(entry):
+            continue
+        if name in OWN_FILES:
+            if not is_plain_file(entry):
+                foreign.append(name)
+        elif name in OWN_DIRS:
+            if entry.is_symlink() or not entry.is_dir():
+                foreign.append(name)
+                continue
+            listed = registered is not None and name in ("catalog_rows", "rejected", "hit_rows")
+            for child in sorted(entry.iterdir(), key=lambda e: e.name):
+                rel = f"{name}/{child.name}"
+                ok = is_plain_file(child) and (bool(_TMP_NAME.match(child.name)) or (
+                    bool(OWN_DIRS[name].match(child.name)) and (not listed or rel in registered)))
+                if not ok:
+                    foreign.append(rel)
+        elif name == SHARDS_DIR:
+            if entry.is_symlink() or not entry.is_dir():
+                foreign.append(name)
+                continue
+            for shard in sorted(entry.iterdir(), key=lambda e: e.name):
+                rel = f"{name}/{shard.name}"
+                if shard.is_symlink() or not shard.is_dir() or not _SHARD_NAME.match(shard.name):
+                    foreign.append(rel)
+                    continue
+                for child in sorted(shard.iterdir(), key=lambda e: e.name):
+                    child_rel = f"{rel}/{child.name}"
+                    ok = is_plain_file(child) and (bool(_TMP_NAME.match(child.name)) or (
+                        child.name in SHARD_FILE_NAMES and (registered is None or child_rel in registered)))
+                    if not ok:
+                        foreign.append(child_rel)
+        else:
+            foreign.append(name)
     return own, foreign
 
 
@@ -185,9 +253,9 @@ def prepare_output(out, state: dict, force: bool) -> tuple[Path, bool]:
                     raise ScafError(
                         "OUTPUT_EXISTS",
                         f"{out} holds {len(foreign)} entr{'y' if len(foreign) == 1 else 'ies'} scaf did "
-                        "not create; refusing to delete the directory",
+                        "not create (or does not list in its manifest); refusing to delete the directory",
                         hint="Move those files away, or choose another --out.",
-                        details={"foreign_entries": foreign[:20]})
+                        details={"foreign_entries": foreign[:20], "foreign_count": len(foreign)})
                 shutil.rmtree(out)
             elif not published and previous is not None:
                 changed = _input_change(previous, state)

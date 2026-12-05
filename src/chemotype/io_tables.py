@@ -6,15 +6,22 @@ counted). Planning a file reads it once to fix its byte length, SHA-256, row
 count and chunk boundaries:
 
 * plain TSV   -> chunks are byte ranges that end on a line boundary
-* Parquet     -> chunks are row groups
+* Parquet     -> chunks are row ranges inside a row group (a large row group is
+                 split, so it is processed in parallel like any other input)
 * gzip TSV    -> chunks are row ranges of the decompressed stream; a resumed
                  run has to re-read such a file from its beginning
 
-The plan is the snapshot. Every TSV chunk carries the SHA-256 of its bytes and a
-worker refuses a chunk whose bytes no longer match, so a file that is replaced
-while it is being processed cannot leak into the result under the old checksum.
-Parquet row groups are guarded by the file's size and modification time around
-each read, and by re-hashing the file before anything is published.
+The plan is the snapshot. Every chunk carries a SHA-256 of its content - the bytes
+of a TSV chunk, the decoded values of a Parquet row group - and a worker refuses a
+chunk whose content no longer matches *before* it writes anything. So a task is
+only ever recorded as finished for verified input, a file that is replaced while it
+is being processed cannot leak into the result under the old checksum, and after
+the original file is restored the run resumes from verified work only.
+
+The file checksum and the chunk checksums must describe one and the same version
+of the file. Plain TSV is hashed in a single pass. gzip and Parquet need a second
+read (decompression, decoding), so the file is hashed before and after it; if the
+two differ the file changed during planning and the plan is refused.
 """
 
 from __future__ import annotations
@@ -22,9 +29,12 @@ from __future__ import annotations
 import gzip
 import hashlib
 import itertools
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .config import FileSpec
@@ -96,13 +106,29 @@ def _plan_tsv_plain(spec: FileSpec, chunk_rows: int, required: list[str]) -> dic
             "mode": "range", "chunks": chunks}
 
 
-def _plan_tsv_gzip(spec: FileSpec, chunk_rows: int, required: list[str]) -> dict:
+def _raw_sha256(path) -> tuple[str, int]:
     h = hashlib.sha256()
     size = 0
-    with open(spec.path, "rb") as raw:
+    with open(path, "rb") as raw:
         while block := raw.read(_BLOCK):
             h.update(block)
             size += len(block)
+    return h.hexdigest(), size
+
+
+def _same_version(spec: FileSpec, before: tuple[str, int]) -> None:
+    """The file must still be the bytes that were hashed before it was read a second time."""
+    try:
+        after = _raw_sha256(spec.path)
+    except OSError:
+        after = None
+    if after != before:
+        raise ScafError("CHECKSUM_CHANGED", f"{spec.name} changed while it was being planned",
+                        hint="Do not modify input files while scaf reads them. Rerun the command.")
+
+
+def _plan_tsv_gzip(spec: FileSpec, chunk_rows: int, required: list[str]) -> dict:
+    before = _raw_sha256(spec.path)
     chunks, n = [], 0
     try:
         with gzip.open(spec.path, "rb") as f:
@@ -116,29 +142,79 @@ def _plan_tsv_gzip(spec: FileSpec, chunk_rows: int, required: list[str]) -> dict
                 n += len(lines)
     except (OSError, EOFError) as exc:
         raise ScafError("INPUT_INVALID", f"{spec.name} is not a readable gzip file: {exc}") from exc
-    return {"bytes": size, "sha256": h.hexdigest(), "n_rows": n, "columns": columns,
+    _same_version(spec, before)
+    return {"bytes": before[1], "sha256": before[0], "n_rows": n, "columns": columns,
             "mode": "stream", "chunks": chunks}
 
 
-def _plan_parquet(spec: FileSpec, required: list[str]) -> dict:
+def _row_group_strings(table: pa.Table, names: list[str]) -> dict[str, pa.Array]:
+    """The needed columns of a row group as string arrays (what scaf actually uses)."""
+    out = {}
+    for name in names:
+        column = table.column(name)
+        array = column.combine_chunks() if column.num_chunks != 1 else column.chunk(0)
+        try:
+            out[name] = pc.cast(array, pa.large_string())
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
+            raise ScafError("INPUT_INVALID", f"column {name!r} cannot be read as text: {exc}") from exc
+    return out
+
+
+def _strings_digest(arrays: dict[str, pa.Array]) -> str:
+    """SHA-256 over the values of the given string arrays (names in sorted order)."""
     h = hashlib.sha256()
-    size = 0
-    with open(spec.path, "rb") as raw:
-        while block := raw.read(_BLOCK):
-            h.update(block)
-            size += len(block)
+    for name in sorted(arrays):
+        array = arrays[name]
+        n = len(array)
+        h.update(name.encode("utf-8") + b"\0" + n.to_bytes(8, "little"))
+        if n == 0:
+            continue
+        h.update(np.packbits(array.is_valid().to_numpy(zero_copy_only=False)).tobytes())
+        buffers = array.buffers()
+        offsets = np.frombuffer(buffers[1], dtype=np.int64, count=n + 1, offset=array.offset * 8)
+        h.update((offsets - offsets[0]).tobytes())
+        if buffers[2] is not None:
+            h.update(memoryview(buffers[2])[int(offsets[0]):int(offsets[-1])])
+    return h.hexdigest()
+
+
+def _read_row_group(path: str, row_group: int, names: list[str]) -> dict[str, pa.Array]:
+    return _row_group_strings(pq.ParquetFile(path).read_row_group(row_group, columns=sorted(set(names))), names)
+
+
+def _slice_arrays(arrays: dict[str, pa.Array], offset: int, length: int) -> dict[str, pa.Array]:
+    return {name: array.slice(offset, length) for name, array in arrays.items()}
+
+
+def _plan_parquet(spec: FileSpec, chunk_rows: int, required: list[str]) -> dict:
+    before = _raw_sha256(spec.path)
     try:
         pf = pq.ParquetFile(spec.path)
+        columns = _header_columns(spec, list(pf.schema_arrow.names), required)
+        names = sorted(set(columns.values()))
+        groups = [(rg, pf.metadata.row_group(rg).num_rows) for rg in range(pf.metadata.num_row_groups)]
+
+        def digests(item):
+            rg, rows = item
+            arrays = _read_row_group(spec.path, rg, names)
+            return [(offset, min(chunk_rows, rows - offset),
+                     _strings_digest(_slice_arrays(arrays, offset, min(chunk_rows, rows - offset))))
+                    for offset in range(0, rows, chunk_rows)]
+
+        with ThreadPoolExecutor(8) as pool:        # decoding releases the GIL
+            per_group = list(pool.map(digests, groups))
+    except ScafError:
+        raise
     except Exception as exc:
         raise ScafError("INPUT_INVALID", f"{spec.name} is not a readable Parquet file: {exc}") from exc
-    columns = _header_columns(spec, list(pf.schema_arrow.names), required)
     chunks, start = [], 0
-    for rg in range(pf.metadata.num_row_groups):
-        rows = pf.metadata.row_group(rg).num_rows
-        if rows:
-            chunks.append({"start_row": start, "n_rows": rows, "row_group": rg})
+    for (rg, rows), parts in zip(groups, per_group):
+        for offset, length, digest in parts:
+            chunks.append({"start_row": start + offset, "n_rows": length, "row_group": rg,
+                           "row_offset": offset, "sha256": digest})
         start += rows
-    return {"bytes": size, "sha256": h.hexdigest(), "n_rows": start, "columns": columns,
+    _same_version(spec, before)
+    return {"bytes": before[1], "sha256": before[0], "n_rows": start, "columns": columns,
             "mode": "row_group", "chunks": chunks}
 
 
@@ -154,7 +230,7 @@ def plan_inputs(specs: list[FileSpec], chunk_rows: int, required: list[str]) -> 
         if not Path(spec.path).is_file():
             raise ScafError("NOT_FOUND", f"input file {spec.name} does not exist ({spec.path})")
         if spec.format == "parquet":
-            plan = _plan_parquet(spec, required)
+            plan = _plan_parquet(spec, chunk_rows, required)
         elif spec.compression == "gzip":
             plan = _plan_tsv_gzip(spec, chunk_rows, required)
         else:
@@ -163,10 +239,6 @@ def plan_inputs(specs: list[FileSpec], chunk_rows: int, required: list[str]) -> 
         for chunk in plan.pop("chunks"):
             chunk.update(chunk_id=len(chunks), file=index, row_start=row_start + chunk["start_row"])
             chunks.append(chunk)
-        stat = Path(spec.path).stat()
-        plan["stat"] = [stat.st_size, stat.st_mtime_ns]
-        if stat.st_size != plan["bytes"]:
-            raise ScafError("CHECKSUM_CHANGED", f"{spec.name} changed while it was being planned")
         plan["column_names"] = {logical: spec.columns.get(logical, logical)
                                 for logical in required if logical not in spec.constants}
         files.append({"path": spec.name, "abs_path": spec.path, "format": spec.format,
@@ -198,31 +270,6 @@ def _changed(name: str) -> ScafError:
                           "command to resume, or rerun with --force to start from the new content.")
 
 
-def _check_stat(payload: dict) -> None:
-    try:
-        stat = Path(payload["path"]).stat()
-    except OSError:
-        raise _changed(payload["name"]) from None
-    if [stat.st_size, stat.st_mtime_ns] != list(payload["stat"]):
-        raise _changed(payload["name"])
-
-
-def verify_unhashed_inputs(plan: dict) -> None:
-    """Before publishing: re-hash the inputs whose chunks carry no content hash (Parquet)."""
-    for f in plan["files"]:
-        if f["mode"] != "row_group":
-            continue
-        h = hashlib.sha256()
-        try:
-            with open(f["abs_path"], "rb") as raw:
-                while block := raw.read(_BLOCK):
-                    h.update(block)
-        except OSError:
-            raise _changed(f["path"]) from None
-        if h.hexdigest() != f["sha256"]:
-            raise _changed(f["path"])
-
-
 def iter_payloads(plan: dict, skip: set[int] = frozenset()):
     """Yield one self-contained work item per chunk that is not in ``skip``.
 
@@ -235,7 +282,7 @@ def iter_payloads(plan: dict, skip: set[int] = frozenset()):
         if not todo:
             continue
         base = {"path": file["abs_path"], "name": file["path"], "mode": file["mode"],
-                "columns": file["columns"], "constants": file["constants"], "stat": file["stat"]}
+                "columns": file["columns"], "constants": file["constants"]}
         if file["mode"] != "stream":
             for chunk in todo:
                 yield {**base, **chunk}
@@ -263,18 +310,19 @@ def read_payload(payload: dict, logical: list[str]) -> dict[str, list]:
             out[name] = [value] * n
     wanted = [name for name in logical if name not in out]
     if payload["mode"] == "row_group":
-        names = [payload["columns"][name] for name in wanted]
-        _check_stat(payload)
+        # Every mapped column takes part in the checksum, whatever subset is wanted here.
+        names = sorted(set(payload["columns"].values()))
         try:
-            table = pq.ParquetFile(payload["path"]).read_row_group(payload["row_group"], columns=names)
+            arrays = _slice_arrays(_read_row_group(payload["path"], payload["row_group"], names),
+                                   payload["row_offset"], n)
+        except ScafError:
+            raise
         except Exception:
             raise _changed(payload["name"]) from None
-        _check_stat(payload)
-        if table.num_rows != n:
-            raise _changed(payload["name"])
+        if _strings_digest(arrays) != payload["sha256"] or any(len(a) != n for a in arrays.values()):
+            raise _changed(payload["name"])      # not the values the plan (and the manifest) describe
         for name in wanted:
-            values = table.column(payload["columns"][name]).to_pylist()
-            out[name] = [None if v is None else str(v) for v in values]
+            out[name] = arrays[payload["columns"][name]].to_pylist()
         return out
     if payload["mode"] == "range":
         try:
@@ -305,7 +353,7 @@ def read_payload(payload: dict, logical: list[str]) -> dict[str, list]:
 
 def read_all(spec: FileSpec, logical: list[str]) -> tuple[dict, dict[str, list]]:
     """Plan and read a small table completely (used for the seed list)."""
-    plan = plan_inputs([spec], 1 << 62 if spec.format == "tsv" else 1, logical)
+    plan = plan_inputs([spec], 1 << 62, logical)
     out: dict[str, list] = {name: [] for name in logical}
     for payload in iter_payloads(plan):
         part = read_payload(payload, logical)

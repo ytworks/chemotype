@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 
 from .errors import ScafError
 
@@ -165,20 +166,62 @@ def visible_devices() -> list[dict]:
     out = []
     for index, device in enumerate(devices):
         record = {"index": index, **device, **idle_state(device)}
-        if index in _HELD and not record["idle"] and not device.get("compute_processes"):
-            # The memory in use is (at least partly) this process's own: it already runs on
-            # this device, so the device is not somebody else's.
-            record.update(idle=True, busy_reason=None, held_by_this_process=True)
+        if index in _HELD and not record["idle"]:
+            record.update(_held_state(index, device))
         out.append(record)
     return out
 
 
-_HELD: set[int] = set()
+# A device this process already runs on shows this process's own memory, and NVML inside
+# a container cannot tell whose memory it is. So for such a device the process's own
+# footprint is subtracted - what its memory pool holds plus an allowance for its CUDA
+# context - and everything beyond that is treated as somebody else's, exactly like on any
+# other device. Utilization is judged as it is: at selection time this process is not
+# computing, so load on the device is not its own (a brief wait lets its last kernel
+# drain from NVML's moving average).
+OWN_CONTEXT_MB = 1024
+HELD_SETTLE_S = 2.0
+HELD_POLL_S = 0.25
+_HELD: dict = {}            # device -> function returning the bytes this process's pool holds there
 
 
-def mark_held(device: int) -> None:
+def mark_held(device: int, pool_bytes=lambda: 0) -> None:
     """Called when this process creates its CUDA context on a device."""
-    _HELD.add(device)
+    _HELD[device] = pool_bytes
+
+
+def _settled_utilization(index: int, first: int) -> int:
+    utilization = first
+    waited = 0.0
+    while utilization > IDLE_MAX_UTILIZATION and waited < HELD_SETTLE_S:
+        time.sleep(HELD_POLL_S)
+        waited += HELD_POLL_S
+        nvml = _nvml_devices()
+        devices = _apply_visible(nvml) if nvml is not None else None
+        if not devices or index >= len(devices) or devices[index].get("utilization_percent") is None:
+            break
+        utilization = devices[index]["utilization_percent"]
+    return utilization
+
+
+def _held_state(index: int, device: dict) -> dict:
+    """Idle state of a device this process already uses: only load beyond its own counts."""
+    try:
+        own_mb = int(_HELD[index]()) >> 20
+    except Exception:
+        own_mb = 0
+    reasons = []
+    if device.get("compute_processes"):
+        reasons.append(f"{device['compute_processes']} compute process(es) of other programs running")
+    beyond = device["memory_used_mb"] - own_mb - OWN_CONTEXT_MB
+    if beyond > IDLE_MAX_USED_MB:
+        reasons.append(f"{beyond} MiB of memory in use beyond this process's own")
+    utilization = device.get("utilization_percent") or 0
+    if utilization > IDLE_MAX_UTILIZATION:
+        utilization = _settled_utilization(index, utilization)
+        if utilization > IDLE_MAX_UTILIZATION:
+            reasons.append(f"{utilization}% utilization that is not this process's")
+    return {"idle": not reasons, "busy_reason": "; ".join(reasons) or None, "held_by_this_process": True}
 
 
 def idle_state(device: dict) -> dict:

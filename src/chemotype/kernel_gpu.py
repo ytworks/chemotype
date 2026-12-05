@@ -167,7 +167,7 @@ class CupyBackend:
                      "--gpus, or run with --engine cpu.") from exc
         self.cp = cupy
         self.device = device
-        gpuinfo.mark_held(device)
+        gpuinfo.mark_held(device, self.pool_bytes)
         self._out = None
         self._tile_sink = None
         self._pinned = None

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -83,40 +84,56 @@ def _write_single(table: pa.Table, path: Path, fmt: str) -> None:
 _EXPORT_FILE = re.compile(r"^(groups|scaffolds|G\d+(\.part-\d{5})?)\.(parquet|tsv)$")
 
 
-def _prepare_out(out, force: bool) -> Path:
+STAGING = ".scaf-export-staging"
+
+
+def _check_out(out, force: bool) -> tuple[Path, list[Path]]:
+    """Validate the output directory without changing it.
+
+    Returns (directory, files of a previous export to remove once the new one is
+    complete). Nothing is deleted here: an export that fails - unreadable run
+    tables, a wrong index, a full disk - must leave the previous export as it was.
+    """
     out = Path(out)
     if out.exists() and not out.is_dir():
         raise ScafError("OUTPUT_EXISTS", f"{out} exists and is not a directory",
                         hint="--out is a directory; the files are created inside it.")
-    if out.is_dir() and any(out.iterdir()):
-        if not force:
-            raise ScafError("OUTPUT_EXISTS", f"{out} already exists and is not empty",
-                            hint="Pass --force to replace a previous export, or choose another --out.")
-        previous = out / EXPORT_MANIFEST
-        try:
-            record = manifest.read_json(previous) if previous.exists() else None
-        except (OSError, ValueError):
-            record = None
-        if not isinstance(record, dict) or record.get("tool") != manifest.TOOL \
-                or record.get("artifact") != "export":
-            raise ScafError("OUTPUT_EXISTS", f"{out} is not empty and is not a previous scaf export",
-                            hint="Choose a new or empty --out directory.")
-        # Only files this export wrote: listed in its own record and named like export files.
-        listed = {str(entry.get("file")) for entry in record.get("files", []) if isinstance(entry, dict)}
-        mine = {name for name in listed if _EXPORT_FILE.match(name)} | {EXPORT_MANIFEST}
-        foreign = sorted(e.name for e in out.iterdir() if e.name not in mine)
-        if foreign:
-            raise ScafError("OUTPUT_EXISTS",
-                            f"{out} holds {len(foreign)} entr{'y' if len(foreign) == 1 else 'ies'} the "
-                            "previous export did not create; refusing to replace it",
-                            hint="Move those files away, or choose another --out.",
-                            details={"foreign_entries": foreign[:20]})
-        for name in mine:
-            target = out / name
-            if target.is_file():
-                target.unlink()
-    out.mkdir(parents=True, exist_ok=True)
-    return out
+    if not out.is_dir():
+        return out, []
+    entries = [e for e in out.iterdir()]
+    staging = out / STAGING
+    if staging in entries:
+        # Left behind by an export that was killed. Ours only if it looks like one.
+        if staging.is_symlink() or not staging.is_dir() or any(
+                not _EXPORT_FILE.match(e.name) or not e.is_file() or e.is_symlink() for e in staging.iterdir()):
+            raise ScafError("OUTPUT_EXISTS", f"{staging} is not a leftover of a scaf export",
+                            hint="Remove it, or choose another --out.")
+        entries.remove(staging)
+    if not entries:
+        return out, []
+    if not force:
+        raise ScafError("OUTPUT_EXISTS", f"{out} already exists and is not empty",
+                        hint="Pass --force to replace a previous export, or choose another --out.")
+    previous = out / EXPORT_MANIFEST
+    try:
+        record = manifest.read_json(previous) if previous.exists() else None
+    except (OSError, ValueError):
+        record = None
+    if not isinstance(record, dict) or record.get("tool") != manifest.TOOL \
+            or record.get("artifact") != "export":
+        raise ScafError("OUTPUT_EXISTS", f"{out} is not empty and is not a previous scaf export",
+                        hint="Choose a new or empty --out directory.")
+    # Only files that export wrote: listed in its own record and named like export files.
+    listed = {str(entry.get("file")) for entry in record.get("files", []) if isinstance(entry, dict)}
+    mine = {name for name in listed if _EXPORT_FILE.match(name)} | {EXPORT_MANIFEST}
+    foreign = sorted(e.name for e in entries if e.name not in mine or e.is_symlink() or not e.is_file())
+    if foreign:
+        raise ScafError("OUTPUT_EXISTS",
+                        f"{out} holds {len(foreign)} entr{'y' if len(foreign) == 1 else 'ies'} the "
+                        "previous export did not create; refusing to replace it",
+                        hint="Move those files away, or choose another --out.",
+                        details={"foreign_entries": foreign[:20]})
+    return out, [out / name for name in sorted(mine)]
 
 
 def _windows(member_counts: list[int], budget: int):
@@ -173,23 +190,28 @@ def _index_rows(index: Index, hits: dict, window: list) -> pa.Table:
     return rows.take(pa.array(inverse)).append_column("_hit", pa.array(hit_pos))
 
 
-FEW_SCAFFOLDS = 64      # up to this many whole scaffolds in a window, read only the chunks that hold them
+FEW_SCAFFOLDS = 64      # up to this many whole scaffolds in a window are fetched by exact row range
 
 
 def _scan_rows(run: Path, hit_index: runs.HitIndex, hits: dict, window: list, chunk_ids: list[int]) -> pa.Table:
     """Hit rows of one window of a scan run, in output order, with a ``_hit`` column.
 
-    The rows of a scaffold lie in the ``hit_rows`` chunk files in ascending row
-    order, and the run's hit index says how many each chunk holds. A window is a
-    list of pieces (hit, first row, last row):
+    A ``hit_rows`` chunk file keeps the rows of each scaffold together, in small
+    Parquet row groups, and the run's hit index gives the row range of every
+    scaffold in every chunk file. A window is a list of pieces (hit, first row,
+    last row):
 
     * a piece that is a *part* of a scaffold (a frequent scaffold cut across
-      windows) maps to a few chunks and a row range in each, and only those rows
-      are kept - a scaffold with a hundred million rows is never loaded whole;
-    * pieces that are whole scaffolds are fetched together: each chunk is filtered
-      once for all of their keys.
+      windows), and whole scaffolds when there are only a few, map to exact row
+      ranges; only the row groups overlapping them are decoded. Neither a
+      scaffold with a hundred million rows nor a chunk of millions of rows is
+      ever loaded whole;
+    * many small whole scaffolds are fetched together: each chunk file is passed
+      through one row group at a time and filtered for all of their keys.
 
-    Everything per row is done on arrays; Python only loops over pieces and chunks.
+    Memory is the rows of the window plus one row group per reader thread.
+    Everything per row is done on arrays; Python only loops over pieces, chunks
+    and row groups.
     """
     n_pieces = len(window)
     positions = np.array([pos for pos, _, _ in window], dtype=np.int64)
@@ -201,22 +223,17 @@ def _scan_rows(run: Path, hit_index: runs.HitIndex, hits: dict, window: list, ch
     whole = [w for w, (pos, first, last) in enumerate(window)
              if first == 0 and last == int(hits["member_count"][pos])]
     whole_set = set(whole)
-    # key -> the pieces that want all of its rows (several when groups share the scaffold)
-    pieces_of_key: dict[str, list[int]] = {}
+    pieces_of_key: dict[str, list[int]] = {}              # key -> pieces that want all of its rows
     for w in whole:
         pieces_of_key.setdefault(piece_keys[w], []).append(w)
     unique_keys = sorted(pieces_of_key)
-    key_array = pa.array(unique_keys, pa.string())
-    flat = np.array([w for key in unique_keys for w in pieces_of_key[key]], dtype=np.int64)
-    per_key = np.array([len(pieces_of_key[key]) for key in unique_keys], dtype=np.int64)
-    key_start = np.concatenate(([0], np.cumsum(per_key)))[:-1] if unique_keys else np.zeros(0, dtype=np.int64)
+    bulk = len(unique_keys) > FEW_SCAFFOLDS
 
-    # chunk id -> [(piece, key, first row in chunk, last row in chunk)] for partial pieces
-    ranges: dict[int, list] = {}
-    for w, (pos, first, last) in enumerate(window):
-        if w in whole_set:
-            continue
-        chunks, counts = hit_index.chunks_of(piece_kinds[w], piece_keys[w])
+    ranges: dict[int, list] = {}          # chunk id -> [(piece, first file row, last file row)]
+
+    def add_ranges(w: int, first: int, last: int) -> None:
+        pos = window[w][0]
+        chunks, counts, starts = hit_index.chunks_of(piece_kinds[w], piece_keys[w])
         ends = np.cumsum(counts)
         if not len(ends) or int(ends[-1]) != int(hits["member_count"][pos]):
             raise ScafError("INDEX_CORRUPT", f"scaffold {piece_keys[w]!r}: the hit index counts "
@@ -225,55 +242,81 @@ def _scan_rows(run: Path, hit_index: runs.HitIndex, hits: dict, window: list, ch
         k = int(np.searchsorted(ends, first, "right"))
         while k < len(ends) and int(ends[k]) - int(counts[k]) < last:
             begin = int(ends[k]) - int(counts[k])
-            ranges.setdefault(int(chunks[k]), []).append(
-                (w, piece_keys[w], max(first, begin) - begin, min(last, int(ends[k])) - begin))
+            lo, hi = max(first, begin) - begin, min(last, int(ends[k])) - begin
+            ranges.setdefault(int(chunks[k]), []).append((w, int(starts[k]) + lo, int(starts[k]) + hi))
             k += 1
 
-    if len(unique_keys) > FEW_SCAFFOLDS:
-        whole_chunks = set(chunk_ids)                     # many small scaffolds: they are everywhere
+    for w, (pos, first, last) in enumerate(window):
+        if w not in whole_set:
+            add_ranges(w, first, last)
+        elif not bulk:
+            add_ranges(w, 0, last)
+    if bulk:
+        key_array = pa.array(unique_keys, pa.string())
+        flat = np.array([w for key in unique_keys for w in pieces_of_key[key]], dtype=np.int64)
+        per_key = np.array([len(pieces_of_key[key]) for key in unique_keys], dtype=np.int64)
+        key_start = np.concatenate(([0], np.cumsum(per_key)))[:-1]
+        bulk_chunks = set(chunk_ids)
     else:
-        whole_chunks = set()
-        for key in unique_keys:
-            w = pieces_of_key[key][0]
-            whole_chunks.update(int(c) for c in hit_index.chunks_of(piece_kinds[w], key)[0])
+        bulk_chunks = set()
 
     columns = ["row_id", "source_id", "vendor_id", "original_smiles"]
 
     def read(chunk_id: int):
         path = run / "hit_rows" / f"{chunk_name(chunk_id)}.parquet"
         if not path.exists():
+            if chunk_id in ranges:
+                raise ScafError("INDEX_CORRUPT", f"{path} is missing")
             return None
         try:
-            table = pq.read_table(path, use_threads=False)
+            pf = pq.ParquetFile(path)
+            group_rows = np.array([pf.metadata.row_group(g).num_rows for g in range(pf.metadata.num_row_groups)],
+                                  dtype=np.int64)
         except Exception as exc:
             raise ScafError("INDEX_CORRUPT", f"{path} is unreadable: {exc}") from exc
-        parts, piece_parts = [], []
-        if chunk_id in whole_chunks and unique_keys:
-            which = pc.index_in(table["target_key"], value_set=key_array).combine_chunks()
-            rows = np.flatnonzero(which.is_valid().to_numpy(zero_copy_only=False))
-            if len(rows):
-                key_no = which.to_numpy(zero_copy_only=False)[rows].astype(np.int64)
-                copies = per_key[key_no]                   # a row goes to every piece of its key
-                row_rep = np.repeat(rows, copies)
-                within = np.arange(len(row_rep)) - np.repeat(np.cumsum(copies) - copies, copies)
-                parts.append(row_rep)
-                piece_parts.append(flat[np.repeat(key_start[key_no], copies) + within])
-        for w, key, lo, hi in ranges.get(chunk_id, ()):
-            rows = np.flatnonzero(pc.equal(table["target_key"], key).to_numpy(zero_copy_only=False))
-            if hi > len(rows):
-                raise ScafError("INDEX_CORRUPT", f"{path} holds {len(rows)} rows of scaffold {key!r}, "
-                                                 f"the hit index expects at least {hi}")
-            parts.append(rows[lo:hi])                      # rows of a chunk file are in row_id order
-            piece_parts.append(np.full(hi - lo, w, dtype=np.int64))
-        if not parts:
+        group_end = np.cumsum(group_rows)
+        group_start = group_end - group_rows
+        tables, pieces = [], []
+        by_group: dict[int, list] = {}
+        for w, first, last in ranges.get(chunk_id, ()):
+            if last > (int(group_end[-1]) if len(group_end) else 0):
+                raise ScafError("INDEX_CORRUPT", f"{path} is shorter than the hit index says")
+            g = int(np.searchsorted(group_end, first, "right"))
+            while g < len(group_end) and int(group_start[g]) < last:
+                lo, hi = max(first, int(group_start[g])), min(last, int(group_end[g]))
+                by_group.setdefault(g, []).append((w, lo - int(group_start[g]), hi - int(group_start[g])))
+                g += 1
+        try:
+            for g in sorted(by_group):                      # only the row groups that hold wanted rows
+                table = pf.read_row_group(g, columns=columns, use_threads=False)
+                rows = np.concatenate([np.arange(lo, hi) for _, lo, hi in by_group[g]])
+                tables.append(table.take(pa.array(rows)))
+                pieces.append(np.concatenate([np.full(hi - lo, w, dtype=np.int64) for w, lo, hi in by_group[g]]))
+            if chunk_id in bulk_chunks:
+                for g in range(len(group_rows)):            # one bounded row group at a time
+                    table = pf.read_row_group(g, columns=[*columns, "target_key"], use_threads=False)
+                    which = pc.index_in(table["target_key"], value_set=key_array).combine_chunks()
+                    rows = np.flatnonzero(which.is_valid().to_numpy(zero_copy_only=False))
+                    if not len(rows):
+                        continue
+                    key_no = which.to_numpy(zero_copy_only=False)[rows].astype(np.int64)
+                    copies = per_key[key_no]                # a row goes to every piece of its key
+                    row_rep = np.repeat(rows, copies)
+                    within = np.arange(len(row_rep)) - np.repeat(np.cumsum(copies) - copies, copies)
+                    tables.append(table.select(columns).take(pa.array(row_rep)))
+                    pieces.append(flat[np.repeat(key_start[key_no], copies) + within])
+        except ScafError:
+            raise
+        except Exception as exc:
+            raise ScafError("INDEX_CORRUPT", f"{path} is unreadable: {exc}") from exc
+        if not tables:
             return None
-        rows, piece = np.concatenate(parts), np.concatenate(piece_parts)
-        return table.select(columns).take(pa.array(rows)), piece
+        return pa.concat_tables(tables), np.concatenate(pieces)
 
-    needed = sorted(whole_chunks | set(ranges))
+    needed = sorted(bulk_chunks | set(ranges))
     tables, piece_ids = [], []
     with ThreadPoolExecutor(READ_THREADS) as pool:
-        for result in pool.map(read, needed):              # chunk order is row order
+        for result in pool.map(read, needed):
             if result is not None:
                 tables.append(result[0])
                 piece_ids.append(result[1])
@@ -283,11 +326,9 @@ def _scan_rows(run: Path, hit_index: runs.HitIndex, hits: dict, window: list, ch
         w = int(np.flatnonzero(got_rows != want_rows)[0])
         raise ScafError("INDEX_CORRUPT", f"scaffold {piece_keys[w]!r}: read {int(got_rows[w])} hit rows, "
                                          f"expected {int(want_rows[w])}")
-    # Within a chunk rows are ascending and chunks were visited in order, so a stable sort
-    # by piece leaves every piece in row_id order.
-    row_ids = pa.concat_tables(tables)["row_id"].to_numpy() if tables else np.zeros(0, dtype=np.uint64)
-    order = np.lexsort((row_ids, piece))
-    return pa.concat_tables(tables).take(pa.array(order)).append_column("_hit", pa.array(positions[piece[order]]))
+    rows = pa.concat_tables(tables)
+    order = np.lexsort((rows["row_id"].to_numpy(), piece))          # piece, then row_id
+    return rows.take(pa.array(order)).append_column("_hit", pa.array(positions[piece[order]]))
 
 
 def _export_compounds(run: Path, mf: dict, hits_table: pa.Table, group_ids: list[str], counts: dict,
@@ -391,23 +432,25 @@ def run_export(run_path, level: str, out, group: str | None = None, fmt: str = "
         counts_table = pq.read_table(run / runs.GROUP_COUNTS)
     except Exception as exc:
         raise ScafError("INDEX_CORRUPT", f"run tables in {run} are unreadable: {exc}") from exc
-
-    def read_hits() -> pa.Table:
-        """Only for --level scaffolds/compounds: counts never cost in proportion to the hits."""
-        try:
-            return pq.read_table(run / runs.GROUP_HITS,
-                                 filters=[("group_id", "==", group)] if group is not None else None)
-        except Exception as exc:
-            raise ScafError("INDEX_CORRUPT", f"{run / runs.GROUP_HITS} is unreadable: {exc}") from exc
     all_groups = counts_table["group_id"].to_pylist()
     if group is not None and group not in all_groups:
         raise ScafError("NOT_FOUND", f"group {group!r} does not exist in this run",
                         hint="Group ids look like G0001; list them with `scaf export --level groups`.",
                         details={"first_groups": all_groups[:10], "groups": len(all_groups)})
     group_ids = [group] if group is not None else all_groups
-    out = _prepare_out(out, force)
-    started = time.monotonic()   # counts are fixed at this point; from here on it is expansion
+    out, previous = _check_out(out, force)
 
+    # The hit table is only opened for --level scaffolds/compounds (counts never cost in
+    # proportion to the hits), and it is opened *before* anything in --out is touched.
+    hits = None
+    if level != "groups":
+        try:
+            hits = pq.read_table(run / runs.GROUP_HITS,
+                                 filters=[("group_id", "==", group)] if group is not None else None)
+        except Exception as exc:
+            raise ScafError("INDEX_CORRUPT", f"{run / runs.GROUP_HITS} is unreadable: {exc}") from exc
+
+    started = time.monotonic()   # counts are fixed at this point; from here on it is expansion
     if group is not None:
         counts_table = counts_table.filter(pc.equal(counts_table["group_id"], group))
     scaffold_counts = dict(zip(counts_table["group_id"].to_pylist(), counts_table["scaffold_count"].to_pylist()))
@@ -416,30 +459,46 @@ def run_export(run_path, level: str, out, group: str | None = None, fmt: str = "
                     "groups": len(group_ids),
                     "scaffold_rows": sum(scaffold_counts.values()),
                     "compound_rows": sum(compound_counts.values())}
-    if level == "groups":
-        name = f"groups.{fmt}"
-        _write_single(counts_table, out / name, fmt)
-        files = [{"file": name, "rows": counts_table.num_rows}]
-        result["group_counts"] = [
-            {"group_id": g, "scaffold_count": scaffold_counts[g], "compound_count": compound_counts[g]}
-            for g in group_ids]
-    elif level == "scaffolds":
-        name = f"scaffolds.{fmt}"
-        hits = read_hits()
-        _write_single(hits, out / name, fmt)
-        files = [{"file": name, "rows": hits.num_rows}]
-    else:
-        files = _export_compounds(run, mf, read_hits(), group_ids, compound_counts, out, fmt, index,
-                                  part_rows, log)
-        written = sum(f["rows"] for f in files)
-        if written != result["compound_rows"]:
-            raise ScafError("INTERNAL", f"wrote {written} rows, expected {result['compound_rows']}")
-    result["files"] = files
-    result["rows_written"] = sum(f["rows"] for f in files)
-    result["bytes_written"] = sum((out / f["file"]).stat().st_size for f in files)
+
+    # Everything is written into a staging directory. The previous export, if any, is
+    # replaced only after the new one is complete, so a failure leaves it untouched.
+    out.mkdir(parents=True, exist_ok=True)
+    stage = out / STAGING
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir()
+    try:
+        if level == "groups":
+            name = f"groups.{fmt}"
+            _write_single(counts_table, stage / name, fmt)
+            files = [{"file": name, "rows": counts_table.num_rows}]
+            result["group_counts"] = [
+                {"group_id": g, "scaffold_count": scaffold_counts[g], "compound_count": compound_counts[g]}
+                for g in group_ids]
+        elif level == "scaffolds":
+            name = f"scaffolds.{fmt}"
+            _write_single(hits, stage / name, fmt)
+            files = [{"file": name, "rows": hits.num_rows}]
+        else:
+            files = _export_compounds(run, mf, hits, group_ids, compound_counts, stage, fmt, index,
+                                      part_rows, log)
+            written = sum(f["rows"] for f in files)
+            if written != result["compound_rows"]:
+                raise ScafError("INTERNAL", f"wrote {written} rows, expected {result['compound_rows']}")
+        result["files"] = files
+        result["rows_written"] = sum(f["rows"] for f in files)
+        result["bytes_written"] = sum((stage / f["file"]).stat().st_size for f in files)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    for old in previous:
+        if old.is_file():
+            old.unlink()
+    for f in files:
+        os.replace(stage / f["file"], out / f["file"])
+    stage.rmdir()
     manifest.write_json_atomic(out / EXPORT_MANIFEST, {"tool": manifest.TOOL, "artifact": "export",
                                                        **{k: v for k, v in result.items()
-                                                                              if k != "group_counts"}})
+                                                          if k != "group_counts"}})
     seconds = time.monotonic() - started
     result["write_s"] = round(seconds, 3)
     result["rows_per_s"] = round(result["rows_written"] / seconds) if seconds > 0 else None
