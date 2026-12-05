@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chemotype"
+version = "0.1.0"
+description = "Scaffold clustering and similarity search over large SMILES catalogs (batch CLI: scaf)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    # The RDKit version is part of the chemistry digest: queries and indexes built
+    # with different versions refuse to be combined. Bump deliberately.
+    "rdkit==2026.9.3",
+    "numpy>=2.0",
+    "pyarrow>=15",
+    "PyYAML>=6",
+]
+
+[project.optional-dependencies]
+# "ctk" brings the CUDA 12 runtime, NVRTC and headers as wheels: CuPy compiles its
+# kernels at run time and cannot do so without the headers.
+gpu = ["cupy-cuda12x[ctk]>=14"]
+test = ["pytest>=8"]
+
+[project.scripts]
+scaf = "chemotype.cli:main"
+chemotype = "chemotype.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
