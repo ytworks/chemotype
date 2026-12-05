@@ -78,7 +78,8 @@ void group_max_filter(const unsigned short* out, const int* b, const int* a,
 class CupyBackend:
     """CUDA backend. Raises GPU_UNAVAILABLE at construction if it cannot run."""
 
-    def __init__(self):
+    def __init__(self, device: int = 0):
+        from . import gpuinfo  # noqa: F401  (fixes CUDA_DEVICE_ORDER before CUDA starts)
         try:
             import cupy
         except Exception as exc:
@@ -88,8 +89,9 @@ class CupyBackend:
                      "`pip install chemotype[gpu]`, or run with --engine cpu.") from exc
         try:
             count = cupy.cuda.runtime.getDeviceCount()
-            if count < 1:
-                raise RuntimeError("no CUDA device")
+            if not 0 <= device < count:
+                raise RuntimeError(f"device {device} requested, {count} visible")
+            cupy.cuda.Device(device).use()       # every later allocation of this process goes here
             module = cupy.RawModule(code=_KERNEL_SOURCE)
             self._kernel = module.get_function("tanimoto_tile")
             self._filter = module.get_function("group_max_filter")
@@ -99,6 +101,7 @@ class CupyBackend:
                 hint="Check the driver and that the container was started with --gpus all, "
                      "or run with --engine cpu.") from exc
         self.cp = cupy
+        self.device = device
 
     def upload(self, array: np.ndarray):
         return self.cp.asarray(array)
@@ -126,14 +129,26 @@ class CupyBackend:
     def release(self) -> None:
         self.cp.get_default_memory_pool().free_all_blocks()
 
+    def pool_bytes(self) -> int:
+        """Device memory currently held by this process's pool (grows to the peak in use)."""
+        return int(self.cp.get_default_memory_pool().total_bytes())
+
 
 _backend: CupyBackend | None = None
+
+
+def use_device(device: int) -> CupyBackend:
+    """Bind this process to one device. One process drives one device."""
+    global _backend
+    if _backend is None or _backend.device != device:
+        _backend = CupyBackend(device)
+    return _backend
 
 
 def get_backend() -> CupyBackend:
     global _backend
     if _backend is None:
-        _backend = CupyBackend()
+        _backend = CupyBackend(0)
     return _backend
 
 

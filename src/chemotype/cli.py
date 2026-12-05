@@ -83,9 +83,17 @@ COMMANDS = [
             {"flags": ["--index"], "type": "path", "required": True, "help": "Index directory from `scaf build`."},
             _RUN_CONFIG, _THRESHOLD, _EDIT_RULES,
             {"flags": ["--out"], "type": "path", "required": True, "help": "Output directory (run artifact)."},
-            {"flags": ["--engine"], "type": "str", "default": "cpu", "choices": ["cpu", "gpu", "reference"],
-             "help": "cpu: packed AND+popcount baseline. gpu: CuPy tiles (fails with GPU_UNAVAILABLE "
-                     "if no device). reference: slow all-pairs oracle for small data."},
+            {"flags": ["--engine"], "type": "str", "default": "cpu",
+             "choices": ["cpu", "gpu", "auto", "reference"],
+             "help": "cpu: native AND+popcount kernel on --workers processes. gpu: CuPy tiles, one process "
+                     "per device (GPU_UNAVAILABLE if none can be used). auto: whichever is estimated to "
+                     "finish first; falls back to cpu when no idle GPU exists. reference: slow all-pairs "
+                     "oracle for small data. All engines write identical tables."},
+            {"flags": ["--gpu-devices"], "type": "str", "default": "auto",
+             "help": "GPUs for --engine gpu/auto. auto: idle devices only (never one another process is "
+                     "using). Or CUDA indices such as 0 or 0,1, taken as given. See `scaf doctor`."},
+            {"flags": ["--gpu-count"], "type": "int", "default": 1,
+             "help": "How many idle GPUs --gpu-devices auto may take."},
             _WORKERS, _FORCE,
         ],
         "writes": ["group_hits.parquet", "edit_evidence.parquet", "group_counts.parquet", "manifest.json"],
@@ -140,6 +148,15 @@ COMMANDS = [
         "name": "inspect",
         "summary": "Show what a directory created by scaf contains (manifest, counts, progress) without reading the data.",
         "args": [{"flags": ["path"], "type": "path", "required": True, "help": "A directory created by scaf."}],
+        "writes": [],
+    },
+    {
+        "name": "doctor",
+        "summary": "Check this installation: versions, CPU kernel, GPUs and their current use, and a built-in "
+                   "end-to-end example. Run it first on a new machine.",
+        "args": [
+            {"flags": ["--skip-selftest"], "type": "flag", "help": "Only report the environment; do not run the example."},
+        ],
         "writes": [],
     },
     {
@@ -250,7 +267,8 @@ def _cmd_build(args, log):
 def _cmd_search(args, log):
     from .search import run_search
     return run_search(args.queries, args.index, _run_config(args), args.out, engine=args.engine,
-                      workers=_workers(args), force=args.force, log=log)
+                      workers=_workers(args), force=args.force, log=log,
+                      gpu_devices=args.gpu_devices, gpu_count=args.gpu_count)
 
 
 def _cmd_scan(args, log):
@@ -281,6 +299,11 @@ def _cmd_inspect(args, log):
     return run_inspect(args.path)
 
 
+def _cmd_doctor(args, log):
+    from .doctor import run_doctor
+    return run_doctor(selftest=not args.skip_selftest, log=log)
+
+
 def _cmd_init(args, log):
     from . import chem, config
     from .manifest import write_bytes_atomic
@@ -306,8 +329,8 @@ def _cmd_describe(args, log):
 
 
 _HANDLERS = {"cluster": _cmd_cluster, "build": _cmd_build, "search": _cmd_search, "scan": _cmd_scan,
-             "export": _cmd_export, "verify": _cmd_verify, "inspect": _cmd_inspect, "init": _cmd_init,
-             "describe": _cmd_describe}
+             "export": _cmd_export, "verify": _cmd_verify, "inspect": _cmd_inspect, "doctor": _cmd_doctor,
+             "init": _cmd_init, "describe": _cmd_describe}
 
 
 def _emit(result: dict, pretty: bool) -> None:

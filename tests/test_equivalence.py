@@ -354,3 +354,39 @@ def test_gpu_engine_is_bytewise_equal_to_cpu(capsys, built, tmp_path, threshold,
     for table in RESULT_TABLES:
         assert (tmp_path / "gpu" / table).read_bytes() == (tmp_path / "cpu" / table).read_bytes(), table
     assert scaf(capsys, "verify", tmp_path / "gpu")["failed"] == 0
+
+
+def test_two_gpus_and_auto_engine(capsys, built, tmp_path):
+    from chemotype import gpuinfo
+    from chemotype.errors import ScafError
+    try:
+        idle = gpuinfo.select_devices("auto", 2)
+    except ScafError:
+        pytest.skip("no idle CUDA device")
+    if len(idle) < 2:
+        pytest.skip("fewer than two idle CUDA devices")
+    root, work, _, _, _ = built
+    common = ["--queries", work / "queries", "--index", work / "index", "--edit-rules", "AROM_CH_N_1"]
+    scaf(capsys, "search", *common, "--engine", "cpu", "--workers", 2, "--out", tmp_path / "cpu")
+    two = scaf(capsys, "search", *common, "--engine", "gpu", "--gpu-count", 2, "--out", tmp_path / "gpu2")
+    assert two["gpu_devices"] == idle and two["workers"] == 2 and two["gpu_memory_pool_mb"] is not None
+    named = scaf(capsys, "search", *common, "--engine", "gpu", "--gpu-devices", f"{idle[1]}",
+                 "--out", tmp_path / "gpu1")
+    assert named["gpu_devices"] == [idle[1]]
+    for run in ("gpu2", "gpu1"):
+        for table in RESULT_TABLES:
+            assert (tmp_path / run / table).read_bytes() == (tmp_path / "cpu" / table).read_bytes(), (run, table)
+    # A small job: auto estimates that the CPU finishes first and says why.
+    auto = scaf(capsys, "search", *common, "--engine", "auto", "--out", tmp_path / "auto")
+    assert auto["engine"] == "cpu" and "estimated" in auto["engine_reason"]
+    # A run interrupted on one engine can be finished on another.
+    import os
+    os.environ[parallel.FAULT_ENV] = "3"
+    try:
+        scaf(capsys, "search", *common, "--engine", "cpu", "--workers", 1, "--out", tmp_path / "mixed", expect_ok=False)
+    finally:
+        del os.environ[parallel.FAULT_ENV]
+    mixed = scaf(capsys, "search", *common, "--engine", "gpu", "--out", tmp_path / "mixed")
+    assert mixed["resumed"] is True and mixed["tasks_reused"] == 3
+    for table in RESULT_TABLES:
+        assert (tmp_path / "mixed" / table).read_bytes() == (tmp_path / "cpu" / table).read_bytes()

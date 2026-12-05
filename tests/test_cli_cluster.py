@@ -11,7 +11,8 @@ from helpers import scaf, write_tsv
 def test_describe_lists_every_command_and_error_code(capsys):
     res = scaf(capsys, "describe")
     names = [c["name"] for c in res["commands"]]
-    assert names == ["cluster", "build", "search", "scan", "export", "verify", "inspect", "init", "describe"]
+    assert names == ["cluster", "build", "search", "scan", "export", "verify", "inspect", "doctor", "init",
+                     "describe"]
     assert set(res["error_codes"]) == set(ERROR_CODES)
     assert res["reasons"]["bits"] == {"IDENTITY": 1, "SIMILARITY": 2, "ONE_EDIT": 4}
 

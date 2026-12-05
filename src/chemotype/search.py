@@ -30,6 +30,12 @@ from .threshold import Threshold
 
 PAIRS_PER_WORKER = 25_000_000
 
+# Rough single-device and per-core scoring rates, used only by --engine auto to decide
+# which engine finishes first. Measured on RTX PRO 6000 Blackwell / AVX-512 hosts.
+AUTO_GPU_PAIRS_PER_S = 5.0e9
+AUTO_CPU_PAIRS_PER_S = {"avx512vpopcntdq": 1.5e8, "avx2": 5.0e7, "popcnt": 4.0e7, "generic": 1.2e7, "numpy": 1.0e7}
+AUTO_GPU_START_S = 4.0    # importing CuPy and compiling kernels
+
 _S: dict = {}
 
 
@@ -87,7 +93,7 @@ def _search_shard(shard: int) -> dict:
     name = keys.shard_name(shard)
     task = f"search-{name}"
     stats = {"shard": shard, "scaffolds": sh.n_keys, "pairs_within_bounds": 0, "pairs_possible": 0,
-             "gpu_blocks_on_cpu": 0}
+             "gpu_blocks_on_cpu": 0, "gpu_pool_bytes": 0}
 
     if engine == "reference":
         hit_rows, edit_rows = _reference_shard(sh, ctx)
@@ -102,6 +108,9 @@ def _search_shard(shard: int) -> dict:
         outputs.append(f"_parts/{name}.edits.parquet")
         manifest.write_parquet_atomic(runs.edit_part_table(edit_rows), out / outputs[-1])
     stats["hits"] = len(hit_rows)
+    if engine == "gpu":
+        from . import kernel_gpu
+        stats["gpu_pool_bytes"] = kernel_gpu.get_backend().pool_bytes()
     return {"task": task, "outputs": outputs, "result": stats}
 
 
@@ -231,7 +240,10 @@ def _reference_shard(sh, ctx: SearchContext):
 
 
 def _init_search(index_path: str, queries_path: str, threshold: str, edit_rules: tuple, engine: str,
-                 out: str) -> None:
+                 out: str, device_queue=None) -> None:
+    if engine == "gpu":
+        from . import kernel_gpu
+        kernel_gpu.use_device(device_queue.get())    # one device per worker process
     # Keep initializer arguments tiny: a large pickle makes the parent wait for each
     # spawned worker to boot before it can start the next one. The edit table is read here.
     qs = QuerySet.load(queries_path)
@@ -239,22 +251,54 @@ def _init_search(index_path: str, queries_path: str, threshold: str, edit_rules:
               ctx=SearchContext(qs, Threshold.parse(threshold), qs.edit_table(edit_rules)))
 
 
+def choose_engine(requested: str, pairs: int, workers: int, gpu_devices: str, gpu_count: int):
+    """Resolve --engine to (engine, devices, reason)."""
+    if requested in ("cpu", "reference"):
+        return requested, [], f"--engine {requested}"
+    from . import gpuinfo
+    if requested == "gpu":
+        return "gpu", gpuinfo.select_devices(gpu_devices, gpu_count), "--engine gpu"
+    variant = kernel_cpu.kernel_info().get("native_variant", "numpy") \
+        if kernel_cpu.active_kernel() == "native" else "numpy"
+    cpu_workers = max(1, min(workers, 1 + pairs // PAIRS_PER_WORKER))
+    cpu_s = pairs / (AUTO_CPU_PAIRS_PER_S.get(variant, 1.0e7) * cpu_workers)
+    try:
+        devices = gpuinfo.select_devices(gpu_devices, gpu_count)
+    except ScafError as exc:
+        if exc.code != "GPU_UNAVAILABLE":
+            raise
+        return "cpu", [], f"auto: no GPU to use ({exc.message})"
+    gpu_s = AUTO_GPU_START_S + pairs / (AUTO_GPU_PAIRS_PER_S * len(devices))
+    estimate = f"estimated {cpu_s:.1f} s on {cpu_workers} CPU worker(s) vs {gpu_s:.1f} s on {len(devices)} GPU(s)"
+    if gpu_s < cpu_s:
+        return "gpu", devices, f"auto: {estimate}"
+    return "cpu", [], f"auto: {estimate}"
+
+
 def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine: str = "cpu",
-               workers: int = 1, force: bool = False, log=lambda *a, **k: None) -> dict:
+               workers: int = 1, force: bool = False, log=lambda *a, **k: None,
+               gpu_devices: str = "auto", gpu_count: int = 1) -> dict:
     qs = QuerySet.load(queries_path)
     index = Index(index_path)
     config.require_same_chemistry(qs.manifest["chem"], index.manifest["chem"], "queries", "index")
     if run_cfg.edit_rules:
         config.require_runtime_chemistry(qs.manifest["chem"], "queries")
-    if engine == "gpu":
-        from . import kernel_gpu
-        kernel_gpu.require_device()
-        workers = 1  # one device; tiles are streamed from this process
-    # Starting a worker costs about as much as scoring tens of millions of pairs.
     pairs = index.manifest["counts"]["unique_scaffolds"] * len(qs.keys)
-    workers = max(1, min(workers, 1 + pairs // PAIRS_PER_WORKER))
-    state = {"command": "search", "queries": qs.digest, "index": index.digest,
-             "run": run_cfg.digest, "engine": engine}
+    requested = engine
+    engine, devices, engine_reason = choose_engine(requested, pairs, workers, gpu_devices, gpu_count)
+    device_queue = None
+    if engine == "gpu":
+        import multiprocessing
+        workers = len(devices)                       # one process per device
+        device_queue = multiprocessing.get_context("spawn").Queue()
+        for device in devices:
+            device_queue.put(device)
+    else:
+        # Starting a worker costs about as much as scoring tens of millions of pairs.
+        workers = max(1, min(workers, 1 + pairs // PAIRS_PER_WORKER))
+    # The engine is not part of the state: every engine gives the same tables, so a run
+    # interrupted on one engine may be resumed on another.
+    state = {"command": "search", "queries": qs.digest, "index": index.digest, "run": run_cfg.digest}
     out, resumed = manifest.prepare_output(out, state, force)
     (out / "_parts").mkdir(exist_ok=True)
     ledger = manifest.Ledger(out)
@@ -266,7 +310,7 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
     tasks = [(f"search-{keys.shard_name(s)}", s) for s in index.shard_ids]
     todo = [s for task, s in tasks if ledger.get(task) is None]
     initargs = (str(index.path), str(qs.path), run_cfg.search_threshold.text, run_cfg.edit_rules,
-                engine, str(out))
+                engine, str(out), device_queue)
     started = time.monotonic()
     stage = run_staged(out, ledger, "search", tasks, todo, _search_shard, workers, _init_search,
                        initargs, log, FaultCounter())
@@ -282,6 +326,7 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
         "pairs_within_bounds": sum(r["pairs_within_bounds"] for r in results),
         "gpu_blocks_on_cpu": sum(r["gpu_blocks_on_cpu"] for r in results),
     }
+    gpu_pool_mb = round(max((r.get("gpu_pool_bytes", 0) for r in results), default=0) / (1 << 20), 1)
     counts = runs.finish_run(out, qs, run_id, hit_parts, edit_parts, sum_members=False, extra={
         "mode": "search",
         "engine": engine,
@@ -297,7 +342,9 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
     log("published", out=str(out))
     timings = {"score_s": round(score_s, 3), "write_s": round(time.monotonic() - started - score_s, 3)}
     fresh = not stage["reused"]
-    return {"out": str(out), "run_id": run_id, "mode": "search", "engine": engine, "resumed": resumed,
+    return {"out": str(out), "run_id": run_id, "mode": "search", "engine": engine,
+            "engine_requested": requested, "engine_reason": engine_reason, "gpu_devices": devices,
+            "gpu_memory_pool_mb": gpu_pool_mb if engine == "gpu" else None, "resumed": resumed,
             "tasks_reused": stage["reused"], "workers": workers,
             "search_threshold": run_cfg.search_threshold.text,
             "edit_rules": list(run_cfg.edit_rules), **work, **counts, "timings": timings,
