@@ -14,7 +14,8 @@ ARG VARIANT=cpu
 # ---- runtime bases -------------------------------------------------------
 FROM python:3.12-slim-bookworm AS runtime-cpu
 
-FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04 AS runtime-gpu
+# CUDA 12.8 is the first release that knows Blackwell (RTX 50 / RTX PRO Blackwell) GPUs.
+FROM nvidia/cuda:12.9.1-runtime-ubuntu24.04 AS runtime-gpu
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv \
  && rm -rf /var/lib/apt/lists/*
