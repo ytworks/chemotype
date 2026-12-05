@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 
 from . import chem, fpbits, keys, manifest
 from .errors import ScafError
-from .index_build import POP_SLOTS, SHARD_FILES, chunk_name
+from .index_build import DICT_FILE, POP_SLOTS, SHARD_FILES, chunk_name
 
 
 def _corrupt(path, why: str) -> ScafError:
@@ -29,6 +29,7 @@ class Shard:
     popstart: np.ndarray   # uint64[2, 2050]
     members: np.ndarray    # row ids
     offsets: np.ndarray    # uint64[n_keys + 1]
+    _dictionary: pa.Table | None = None
 
     def kind_range(self, code: int) -> tuple[int, int]:
         return int(self.popstart[code, 0]), int(self.popstart[code, POP_SLOTS - 1])
@@ -39,10 +40,41 @@ class Shard:
         return np.repeat(np.arange(POP_SLOTS - 1), np.diff(self.popstart[code].astype(np.int64)))[:hi - lo]
 
     def dictionary(self) -> pa.Table:
-        try:
-            return pq.read_table(self.path / "dict.parquet")
-        except Exception as exc:
-            raise _corrupt(self.path / "dict.parquet", f"unreadable: {exc}") from exc
+        """The key dictionary, memory-mapped: only the rows that are read get touched."""
+        if self._dictionary is None:
+            path = self.path / DICT_FILE
+            try:
+                table = pa.ipc.open_file(pa.memory_map(str(path), "r")).read_all()
+            except Exception as exc:
+                raise _corrupt(path, f"unreadable: {exc}") from exc
+            if table.num_rows != self.n_keys:
+                raise _corrupt(path, f"has {table.num_rows} rows, expected {self.n_keys}")
+            self._dictionary = table.combine_chunks()
+        return self._dictionary
+
+    @property
+    def n_acyclic(self) -> int:
+        return int(self.popstart[0, -1] - self.popstart[0, 0])
+
+    def find_keys(self, kind: str, key_list: list[str]) -> list[int | None]:
+        """local_id of each (kind, key), by binary search in the sorted dictionary.
+
+        Equality is decided on the full key, never on a hash or a fingerprint.
+        """
+        column = self.dictionary().column("key").chunk(0)
+        first, last = (0, self.n_acyclic) if kind == chem.KIND_ACYCLIC else (self.n_acyclic, self.n_keys)
+        out: list[int | None] = []
+        for key in key_list:
+            want = key.encode("utf-8")
+            lo, hi = first, last
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if column[mid].as_py().encode("utf-8") < want:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            out.append(lo if lo < last and column[lo].as_py() == key else None)
+        return out
 
     def members_of(self, local_id: int) -> np.ndarray:
         return self.members[int(self.offsets[local_id]):int(self.offsets[local_id + 1])]

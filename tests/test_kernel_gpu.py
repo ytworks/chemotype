@@ -225,20 +225,83 @@ def test_cupy_out_of_memory_is_recognized_and_recovered(data):
     T, b, R, a = data
     thr = Threshold.parse("0.5")
     want = kernel_cpu.similarity_hits(T, b, R, a, thr)
-    pool = backend.cp.get_default_memory_pool()
-    backend.release()
+    cp = backend.cp
+    # A fresh pool of 1 MiB, so that memory cached by earlier tests cannot satisfy the requests:
+    # the 3000-row block and its tile do not fit, half of it does.
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=1 << 20)
     seen = []
-    real_is_oom = backend.is_oom
+    real_is_oom, real_new_sink = backend.is_oom, backend.new_sink
     backend.is_oom = lambda exc: (seen.append(type(exc).__name__), real_is_oom(exc))[1]
-    pool.set_limit(size=1 << 20)             # 1 MiB: the 3000-row block and its tile do not fit
+    backend.new_sink = lambda capacity=4096: real_new_sink(4096)      # a hit buffer that fits in 1 MiB
+    cp.cuda.set_allocator(pool.malloc)
     try:
         stats = {}
         got = kernel_gpu.similarity_hits(T, b, R, a, thr, stats=stats, backend=backend,
                                          tile_targets=4096, min_tile_targets=64)
     finally:
-        pool.set_limit(size=0)
-        backend.is_oom = real_is_oom
-        backend.release()
+        backend._out = backend._tile_sink = None
+        cp.cuda.set_allocator(cp.get_default_memory_pool().malloc)
+        backend.is_oom, backend.new_sink = real_is_oom, real_new_sink
     assert same(got, want)
     assert seen and set(seen) == {"OutOfMemoryError"}     # the device really refused, and was recognized
     assert stats["gpu_blocks_on_cpu"] == 0                # smaller blocks fitted; no CPU fallback needed
+
+
+class FakeSinkBackend(FakeBackend):
+    """Stand-in for the buffered protocol: hits collect in a per-block sink of limited capacity."""
+
+    class Sink:
+        def __init__(self, capacity):
+            self.capacity, self.rows, self.count, self.grown = capacity, [], 0, 0
+
+        def reset(self):
+            self.rows, self.count = [], 0
+
+        def collect(self):
+            if self.count > self.capacity:
+                self.capacity, self.grown = self.count, self.grown + 1
+                return None
+            if not self.rows:
+                empty = np.zeros(0, dtype=np.int64)
+                return empty, empty, empty
+            return tuple(np.concatenate(x) for x in zip(*self.rows))
+
+    def __init__(self, capacity, **kw):
+        super().__init__(**kw)
+        self.capacity, self.sinks = capacity, []
+
+    def new_sink(self):
+        self.sinks.append(self.Sink(self.capacity))
+        return self.sinks[-1]
+
+    def tile_into(self, sink, targets, b, refs, a, p, q, group=None, rank=None, t_off=0, j_off=0):
+        t, r, c = self.tile(targets, b, refs, a, p, q, group, rank)
+        sink.count += len(t)
+        room = max(0, sink.capacity - sum(len(x[0]) for x in sink.rows))
+        sink.rows.append((t[:room] + t_off, r[:room] + j_off, c[:room]))      # extra hits are dropped
+
+
+@pytest.mark.parametrize("capacity", [1, 50, 10 ** 9])
+def test_block_hit_buffer_overflow_recomputes_the_block(data, capacity):
+    T, b, R, a = data
+    thr = Threshold.parse("0.5")
+    want = kernel_cpu.similarity_hits(T, b, R, a, thr)
+    backend = FakeSinkBackend(capacity)
+    got = kernel_gpu.similarity_hits(T, b, R, a, thr, backend=backend, tile_targets=512)
+    assert same(got, want)
+    grown = sum(s.grown for s in backend.sinks)
+    assert (grown > 0) == (capacity < 10 ** 9)
+
+
+def test_cupy_hit_buffer_overflow_on_device(data, monkeypatch):
+    backend = _device()
+    if backend is None:
+        pytest.skip("no CUDA device / CuPy")
+    T, b, R, a = data
+    thr = Threshold.parse("0.2")
+    want = kernel_cpu.similarity_hits(T, b, R, a, thr)
+    assert len(want[0]) > 64
+    monkeypatch.setattr(backend, "new_sink", lambda capacity=8: kernel_gpu._Sink(backend.cp, 8))
+    got = kernel_gpu.similarity_hits(T, b, R, a, thr, backend=backend, tile_targets=1024)
+    assert same(got, want)

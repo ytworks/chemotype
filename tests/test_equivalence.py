@@ -326,7 +326,7 @@ def test_uint64_row_ids(capsys, tmp_path, monkeypatch):
     info = scaf(capsys, "inspect", tmp_path / "index")
     assert info["manifest"]["row_id_dtype"] == "uint64"
     shard = next(p for p in (tmp_path / "index" / "shards").iterdir())
-    n_rows = pq.read_table(shard / "dict.parquet")["member_count"].to_numpy().sum()
+    n_rows = pa.ipc.open_file(shard / "dict.arrow").read_all()["member_count"].to_numpy().sum()
     assert (shard / "members.bin").stat().st_size == 8 * n_rows
     assert scaf(capsys, "verify", tmp_path / "index", "--deep")["failed"] == 0
     common = ["--queries", tmp_path / "q", "--threshold", "0.5", "--workers", 1]

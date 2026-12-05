@@ -65,8 +65,8 @@ TABLES = {
         "row": "binary scaffold index of one of 256 shards (XX = first byte of SHA-256 of the "
                "length-prefixed kind and key, in hex)",
         "files": {
-            "dict.parquet": "kind, key, local_id (uint32), member_count (uint64), on_bits (uint16); "
-                            "sorted by (kind, key); local_id is the row position",
+            "dict.arrow": "Arrow IPC file (memory-mappable): kind, key, local_id (uint32), member_count "
+                          "(uint64), on_bits (uint16); sorted by (kind, key); local_id is the row position",
             "fp.bin": "256 bytes per scaffold, sorted by (kind, on_bits, key)",
             "fp_lid.bin": "uint32 little-endian local_id of each fp.bin row",
             "popstart.bin": "uint64[2][2050]: for kind ACYCLIC then RING, first fp.bin row of each "

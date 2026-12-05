@@ -101,8 +101,11 @@ def _verify_index(path: Path, mf: dict, deep: bool, checks: _Checks) -> None:
         rej = path / "rejected" / name
         if rej.exists():
             rejected_rows += pq.ParquetFile(rej).metadata.num_rows
-    checks.add("catalog_rows_complete", catalog_rows == counts["input_rows"] and not missing,
-               f"bad or missing chunks: {missing[:5]}" if missing else "", rows=catalog_rows)
+    if mf.get("synthetic"):
+        checks.skip("catalog_rows_complete", "synthetic benchmark index: it has no catalog rows")
+    else:
+        checks.add("catalog_rows_complete", catalog_rows == counts["input_rows"] and not missing,
+                   f"bad or missing chunks: {missing[:5]}" if missing else "", rows=catalog_rows)
     checks.add("rejected_rows_complete", rejected_rows == counts["rejected_rows"], rows=rejected_rows)
 
     total_rows = total_keys = 0

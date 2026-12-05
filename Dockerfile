@@ -45,6 +45,7 @@ FROM build AS test
 RUN pip install "pytest>=8"
 COPY tests ./tests
 COPY examples ./examples
+COPY benchmarks ./benchmarks
 CMD ["python", "-m", "pytest"]
 
 # ---- final ---------------------------------------------------------------

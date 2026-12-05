@@ -68,6 +68,15 @@ def write_parquet_atomic(table: pa.Table, path) -> None:
     os.replace(tmp, path)
 
 
+def write_arrow_atomic(table: pa.Table, path) -> None:
+    """Uncompressed Arrow IPC file: readers memory-map it and touch only the rows they need."""
+    path = Path(path)
+    tmp = _tmp_name(path)
+    with pa.OSFile(str(tmp), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+    os.replace(tmp, path)
+
+
 def read_json(path) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)

@@ -181,13 +181,8 @@ def _build_shard(shard: int) -> dict:
 
     sdir = out / "shards" / keys.shard_name(shard)
     sdir.mkdir(parents=True, exist_ok=True)
-    manifest.write_parquet_atomic(pa.table({
-        "kind": pa.array([chem.KINDS[c] for c in key_kind], pa.string()),
-        "key": pa.array([kb.decode("utf-8") for kb in key_bytes], pa.string()),
-        "local_id": pa.array(np.arange(n_keys, dtype=np.uint32)),
-        "member_count": pa.array(np.diff(offsets).astype(np.uint64)),
-        "on_bits": pa.array(on_bits.astype(np.uint16)),
-    }), sdir / "dict.parquet")
+    manifest.write_arrow_atomic(dict_table(key_kind, [kb.decode("utf-8") for kb in key_bytes],
+                                           np.diff(offsets), on_bits), sdir / DICT_FILE)
     _write_bin(sdir / "fp.bin", np.ascontiguousarray(words[fp_order]))
     _write_bin(sdir / "fp_lid.bin", fp_order.astype("<u4"))
     _write_bin(sdir / "popstart.bin", popstart)
@@ -201,7 +196,22 @@ def _build_shard(shard: int) -> dict:
                        "acyclic_keys": int((key_kind == chem.KIND_CODE[chem.KIND_ACYCLIC]).sum())}}
 
 
-SHARD_FILES = ("dict.parquet", "fp.bin", "fp_lid.bin", "popstart.bin", "members.bin", "offsets.bin")
+DICT_FILE = "dict.arrow"
+SHARD_FILES = (DICT_FILE, "fp.bin", "fp_lid.bin", "popstart.bin", "members.bin", "offsets.bin")
+
+
+def dict_table(kind_codes, key_list: list[str], member_count, on_bits) -> pa.Table:
+    """The shard's key dictionary: rows ordered by (kind, key); local_id is the row number."""
+    kinds = pa.DictionaryArray.from_arrays(pa.array(np.asarray(kind_codes, dtype=np.int8)),
+                                           pa.array(list(chem.KINDS), pa.string()))
+    n = len(key_list)
+    return pa.table({
+        "kind": kinds,
+        "key": pa.array(key_list, pa.string()),
+        "local_id": pa.array(np.arange(n, dtype=np.uint32)),
+        "member_count": pa.array(np.asarray(member_count).astype(np.uint64)),
+        "on_bits": pa.array(np.asarray(on_bits).astype(np.uint16)),
+    })
 
 
 def run_staged(out: Path, ledger: manifest.Ledger, stage: str, tasks: list[tuple[str, object]],

@@ -19,7 +19,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from . import chem, config, kernel_cpu, keys, manifest, reference, runs
+from . import chem, config, fpbits, kernel_cpu, keys, manifest, reference, runs
 from .errors import ScafError
 from .index import Index
 from .index_build import run_staged
@@ -32,9 +32,9 @@ PAIRS_PER_WORKER = 25_000_000
 
 # Rough single-device and per-core scoring rates, used only by --engine auto to decide
 # which engine finishes first. Measured on RTX PRO 6000 Blackwell / AVX-512 hosts.
-AUTO_GPU_PAIRS_PER_S = 5.0e9
+AUTO_GPU_PAIRS_PER_S = 1.3e10   # end to end per device, including reading and uploading the index
 AUTO_CPU_PAIRS_PER_S = {"avx512vpopcntdq": 1.5e8, "avx2": 5.0e7, "popcnt": 4.0e7, "generic": 1.2e7, "numpy": 1.0e7}
-AUTO_GPU_START_S = 4.0    # importing CuPy and compiling kernels
+AUTO_GPU_START_S = 2.0          # importing CuPy and compiling kernels
 
 _S: dict = {}
 
@@ -73,16 +73,6 @@ class SearchContext:
         return int(c[pick]), int(den[pick]), int(refs[pick])
 
 
-def _lookup(dictionary: pa.Table, n_acyclic: int, kind: str, key_list: list[str]) -> list[int | None]:
-    """local_id of each key in the shard dictionary (rows are (kind, key) ordered)."""
-    if kind == chem.KIND_ACYCLIC:
-        offset, column = 0, dictionary.column("key").slice(0, n_acyclic)
-    else:
-        offset, column = n_acyclic, dictionary.column("key").slice(n_acyclic)
-    found = pc.index_in(pa.array(key_list, pa.string()), value_set=column.combine_chunks())
-    return [None if i is None else i + offset for i in found.to_pylist()]
-
-
 def _search_shard(shard: int) -> dict:
     index: Index = _S["index"]
     ctx: SearchContext = _S["ctx"]
@@ -101,9 +91,10 @@ def _search_shard(shard: int) -> dict:
         hit_rows, edit_rows = _kernel_shard(sh, ctx, engine, stats)
 
     outputs = []
-    if hit_rows:
+    if len(hit_rows):
         outputs.append(f"_parts/{name}.hits.parquet")
-        manifest.write_parquet_atomic(runs.part_table(hit_rows), out / outputs[-1])
+        table = hit_rows if isinstance(hit_rows, pa.Table) else runs.part_table(hit_rows)
+        manifest.write_parquet_atomic(table, out / outputs[-1])
     if edit_rows:
         outputs.append(f"_parts/{name}.edits.parquet")
         manifest.write_parquet_atomic(runs.edit_part_table(edit_rows), out / outputs[-1])
@@ -122,14 +113,21 @@ def _kernel_shard(sh, ctx: SearchContext, engine: str, stats: dict):
         ref_ids, ref_words, a = ctx.kind_refs[code]
         if hi == lo or len(ref_ids) == 0:
             continue
-        targets, b = sh.words[lo:hi], sh.on_bits(code)
+        b = sh.on_bits(code)
+        if engine == "gpu":
+            from . import kernel_gpu
+            # A plain read into page-locked memory is much faster to upload than a memory map.
+            targets = kernel_gpu.get_backend().read_pinned(
+                sh.path / "fp.bin", lo * fpbits.FP_BYTES, (hi - lo) * fpbits.FP_BYTES
+            ).view(fpbits.WORD_DTYPE).reshape(-1, fpbits.FP_WORDS)
+        else:
+            targets = sh.words[lo:hi]
         stats["pairs_possible"] += (hi - lo) * len(ref_ids)
         pop = sh.popstart[code].astype(np.int64)
         b_lo = (thr.p * a + thr.q - 1) // thr.q
         b_hi = (thr.q * a) // thr.p
         stats["pairs_within_bounds"] += int((pop[np.minimum(b_hi, 2048) + 1] - pop[np.minimum(b_lo, 2049)]).sum())
         if engine == "gpu":
-            from . import kernel_gpu
             r, t, c = kernel_gpu.similarity_hits(targets, b, ref_words, a, thr, stats=stats,
                                                  group=qs.group_of_ref[ref_ids], rank=ref_ids)
         else:
@@ -150,8 +148,7 @@ def _kernel_shard(sh, ctx: SearchContext, engine: str, stats: dict):
     edit_lookups = ctx.edits_by_shard.get(sh.shard, [])
     if not len(group) and not exact and not edit_lookups:
         return [], []
-    dictionary = sh.dictionary()
-    n_acyclic = int(sh.popstart[0, -1] - sh.popstart[0, 0])
+    n_acyclic = sh.n_acyclic
     pair_key = group * sh.n_keys + lid
     pair_order = np.argsort(pair_key, kind="stable")
     pair_sorted = pair_key[pair_order]
@@ -167,7 +164,7 @@ def _kernel_shard(sh, ctx: SearchContext, engine: str, stats: dict):
         entries = [e for e in exact if e[0] == kind]
         if not entries:
             continue
-        for (_, key, ref_id), local_id in zip(entries, _lookup(dictionary, n_acyclic, kind, [e[1] for e in entries])):
+        for (_, key, ref_id), local_id in zip(entries, sh.find_keys(kind, [e[1] for e in entries])):
             if local_id is None:
                 continue
             pos = find(int(qs.group_of_ref[ref_id]), local_id)
@@ -182,7 +179,7 @@ def _kernel_shard(sh, ctx: SearchContext, engine: str, stats: dict):
         inverse[np.asarray(sh.fp_lid)] = np.arange(sh.n_keys)
         code = chem.KIND_CODE[chem.KIND_RING]
         ring_bits = None
-        found = _lookup(dictionary, n_acyclic, chem.KIND_RING, [e[1] for e in edit_lookups])
+        found = sh.find_keys(chem.KIND_RING, [e[1] for e in edit_lookups])
         for (_, key, g, rule, source), local_id in zip(edit_lookups, found):
             if local_id is None:
                 continue
@@ -198,18 +195,26 @@ def _kernel_shard(sh, ctx: SearchContext, engine: str, stats: dict):
                 extra_rows[(g, local_id)] = ctx.best_in_group(g, code, np.asarray(sh.words[fp_row]), b_x)
 
     all_lids = np.concatenate((lid, np.array([k[1] for k in extra_rows], dtype=np.int64)))
-    taken = dictionary.take(pa.array(all_lids))
-    key_col = taken.column("key").to_pylist()
-    count_col = taken.column("member_count").to_pylist()
-    kind_col = [0 if i < n_acyclic else 1 for i in all_lids.tolist()]
-    rows = []
-    for i in range(len(group)):
-        rows.append((int(group[i]), kind_col[i], key_col[i].encode("utf-8"), int(num[i]), int(den[i]),
-                     int(ref[i]), int(reasons[i]), count_col[i], sh.shard, int(lid[i])))
-    for j, ((g, local_id), (c, d, best)) in enumerate(extra_rows.items(), start=len(group)):
-        rows.append((g, kind_col[j], key_col[j].encode("utf-8"), c, d, best, ONE_EDIT, count_col[j],
-                     sh.shard, local_id))
-    return rows, edit_rows
+    if not len(all_lids):
+        return [], edit_rows
+    taken = sh.dictionary().select(["key", "member_count"]).take(pa.array(all_lids))
+    extra = list(extra_rows.values())
+
+    def column(main, position, dtype):
+        return pa.array(np.concatenate((main, np.array([e[position] for e in extra], dtype=np.int64))), dtype)
+
+    n_rows = len(all_lids)
+    table = pa.table([
+        pa.array(np.concatenate((group, np.array([k[0] for k in extra_rows], dtype=np.int64))), pa.uint32()),
+        pa.array((all_lids >= n_acyclic).astype(np.uint8)),
+        taken.column("key").combine_chunks().cast(pa.binary()),
+        column(num, 0, pa.uint32()), column(den, 1, pa.uint32()), column(ref, 2, pa.uint32()),
+        pa.array(np.concatenate((reasons, np.full(len(extra), ONE_EDIT, dtype=np.uint8)))),
+        taken.column("member_count").combine_chunks(),
+        pa.array(np.full(n_rows, sh.shard, dtype=np.int16)),
+        pa.array(all_lids.astype(np.uint32)),
+    ], schema=runs.PART_SCHEMA)
+    return table, edit_rows
 
 
 def _reference_shard(sh, ctx: SearchContext):
