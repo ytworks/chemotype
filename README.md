@@ -82,10 +82,28 @@ the external files once. Both produce the same run directory.
 
 Implemented and tested: stages 1 and 2 of the design (chemistry, clustering, persistent
 index, single-pass scan, export, verification, resume) on CPU, with an all-pairs reference
-engine that every other path is tested against. A CuPy GPU kernel is included; its tiling,
-out-of-memory retry and CPU fallback are tested against the CPU kernel through a NumPy
-stand-in, but it has **not been run on a real GPU yet**. Large-scale benchmarks (stage 3)
-have not been run; the thresholds are starting values to be calibrated on real data.
+engine that every other path is tested against.
+
+Measured on one 128-thread host with generated molecules and 2,370 reference scaffolds
+(one run each, default settings; a sanity check, not a tuned benchmark):
+
+| External rows | Unique scaffolds | `build` | `search` | `scan` | `export` (all compounds) |
+|---|---|---|---|---|---|
+| 1,000,000 | 153,161 | 9.6 s | 3.1 s | 9.4 s | 4.5 s for 1.1 M rows |
+| 10,000,000 | 320,708 | 51 s | 3.4 s | 54 s | 37 s for 11.2 M rows |
+
+`search` and `scan` returned identical hits at both sizes, and `verify --deep` passed.
+
+Not verified:
+
+- **The CuPy GPU kernel has not been run on a real GPU.** Its tiling, device-side group
+  maximum, out-of-memory retry and CPU fallback are tested against the CPU kernel through
+  a NumPy stand-in, and both CUDA kernel bodies were compiled as plain C++ and checked
+  against brute force. Run `docker run --rm --gpus all chemotype:gpu-test` (the `test`
+  target built with `VARIANT=gpu`) on a GPU host to execute the three device tests.
+- Scale beyond 10 M rows, real vendor catalogs, and the comparison with FPSim2.
+- The thresholds (0.65 / 0.75) are starting values; chemical precision/recall on known
+  series has not been evaluated.
 
 ## Development
 
