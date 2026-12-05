@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,7 @@ import pyarrow.parquet as pq
 
 from . import manifest, runs
 from .errors import ScafError
-from .index import Index
+from .index import READ_THREADS, Index
 
 EXPORT_MANIFEST = "export.json"
 WINDOW_ROWS = 2_000_000
@@ -160,17 +161,19 @@ def _scan_rows(run: Path, hits: dict, window: list) -> pa.Table:
     by_kind: dict[str, list[str]] = {}
     for kind, key in wanted:
         by_kind.setdefault(kind, []).append(key)
-    parts = []
-    for path in sorted((run / "hit_rows").glob("chunk-*.parquet")):
-        table = pq.read_table(path)
+    value_sets = {kind: pa.array(key_list, pa.string()) for kind, key_list in by_kind.items()}
+
+    def read(path) -> pa.Table:
+        table = pq.read_table(path, use_threads=False)
         mask = None
-        for kind, key_list in by_kind.items():
-            m = pc.and_(pc.equal(table["kind"], kind),
-                        pc.is_in(table["target_key"], value_set=pa.array(key_list, pa.string())))
+        for kind, value_set in value_sets.items():
+            m = pc.and_(pc.equal(table["kind"], kind), pc.is_in(table["target_key"], value_set=value_set))
             mask = m if mask is None else pc.or_(mask, m)
-        table = table.filter(mask)
-        if table.num_rows:
-            parts.append(table)
+        return table.filter(mask)
+
+    files = sorted((run / "hit_rows").glob("chunk-*.parquet"))
+    with ThreadPoolExecutor(READ_THREADS) as pool:
+        parts = [table for table in pool.map(read, files) if table.num_rows]
     if not parts:
         raise ScafError("INDEX_CORRUPT", f"{run / 'hit_rows'} holds no rows for the recorded hits")
     rows = pa.concat_tables(parts).combine_chunks()
@@ -239,26 +242,26 @@ def _export_compounds(run: Path, mf: dict, hits_table: pa.Table, group_ids: list
             state["sink"].write(piece)
             offset += piece.num_rows
 
-    wanted = set(group_ids)
-    selected = [i for i, g in enumerate(hits["group_id"]) if g in wanted]
-    sub = {name: [col[i] for i in selected] for name, col in hits.items()}
+    # hits_table is already restricted to the requested groups and ordered for output.
+    sub = hits
+    meta = hits_table.select(["group_id", *_HIT_COLUMNS])
+    names_of_group, group_code = np.unique(np.array(sub["group_id"], dtype=object), return_inverse=True) \
+        if hits_table.num_rows else (np.array([], dtype=object), np.zeros(0, dtype=np.int64))
     done_rows = 0
     total = sum(sub["member_count"])
     for window in _windows(sub["member_count"], WINDOW_ROWS):
         rows = _index_rows(index, sub, window) if mode == "search" else _scan_rows(run, sub, window)
         hit_pos = rows["_hit"].to_numpy()
-        columns = {"group_id": pa.array([sub["group_id"][p] for p in hit_pos], pa.string()),
-                   "row_id": rows["row_id"], "source_id": rows["source_id"],
+        taken = meta.take(pa.array(hit_pos))
+        columns = {"group_id": taken["group_id"], "row_id": rows["row_id"], "source_id": rows["source_id"],
                    "vendor_id": rows["vendor_id"], "original_smiles": rows["original_smiles"]}
         for name in _HIT_COLUMNS:
-            columns[name] = pa.array([sub[name][p] for p in hit_pos], COMPOUND_SCHEMA.field(name).type)
-        table = pa.table(columns).cast(COMPOUND_SCHEMA)
-        groups_here = table["group_id"].to_pylist()
-        start = 0
-        for i in range(1, len(groups_here) + 1):
-            if i == len(groups_here) or groups_here[i] != groups_here[start]:
-                emit(groups_here[start], table.slice(start, i - start))
-                start = i
+            columns[name] = taken[name]
+        table = pa.table(columns).cast(COMPOUND_SCHEMA).combine_chunks()
+        codes = group_code[hit_pos]
+        edges = np.concatenate(([0], np.flatnonzero(np.diff(codes)) + 1, [len(codes)]))
+        for start, stop in zip(edges[:-1], edges[1:]):
+            emit(str(names_of_group[codes[start]]), table.slice(int(start), int(stop - start)))
         done_rows += table.num_rows
         log("export_progress", rows=done_rows, total_rows=total)
     close_sink()

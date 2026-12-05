@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,6 +13,9 @@ import pyarrow.parquet as pq
 from . import chem, fpbits, keys, manifest
 from .errors import ScafError
 from .index_build import DICT_FILE, POP_SLOTS, SHARD_FILES, chunk_name
+
+
+READ_THREADS = 16     # catalog chunk files decoded concurrently during export
 
 
 def _corrupt(path, why: str) -> ScafError:
@@ -89,6 +93,7 @@ class Index:
         chunks = self.manifest["chunks"]
         self._chunk_starts = np.array([c["row_start"] for c in chunks], dtype=np.int64)
         self._chunk_ids = [c["chunk_id"] for c in chunks]
+        self._readers = None
 
     @property
     def digest(self) -> str:
@@ -125,20 +130,31 @@ class Index:
                      members=load("members.bin", self.row_dtype, entry["n_rows"]), offsets=offsets)
 
     def catalog_rows(self, row_ids: np.ndarray) -> pa.Table:
-        """Catalog rows for ascending ``row_ids`` (row_id, source_id, vendor_id, original_smiles)."""
+        """Catalog rows for ascending ``row_ids`` (row_id, source_id, vendor_id, original_smiles).
+
+        The chunk files that hold the rows are read concurrently.
+        """
         row_ids = np.asarray(row_ids, dtype=np.int64)
-        which = np.searchsorted(self._chunk_starts, row_ids, "right") - 1
-        parts = []
-        for pos in np.unique(which):
-            sel = row_ids[which == pos] - self._chunk_starts[pos]
+        empty = pa.table({"row_id": pa.array([], pa.uint64()), "source_id": pa.array([], pa.string()),
+                          "vendor_id": pa.array([], pa.string()), "original_smiles": pa.array([], pa.string())})
+        if not len(row_ids):
+            return empty
+        cuts = np.searchsorted(row_ids, self._chunk_starts, "left")
+        cuts = np.concatenate((cuts, [len(row_ids)]))
+
+        def read(pos: int) -> pa.Table:
+            sel = row_ids[cuts[pos]:cuts[pos + 1]] - self._chunk_starts[pos]
             path = self.path / "catalog_rows" / f"{chunk_name(self._chunk_ids[pos])}.parquet"
             try:
-                table = pq.read_table(path, columns=["row_id", "source_id", "vendor_id", "original_smiles"])
+                table = pq.read_table(path, columns=["row_id", "source_id", "vendor_id", "original_smiles"],
+                                      use_threads=False)
             except Exception as exc:
                 raise _corrupt(path, f"unreadable: {exc}") from exc
-            parts.append(table.take(pa.array(sel)))
-        if not parts:
-            return pa.table({"row_id": pa.array([], pa.uint64()), "source_id": pa.array([], pa.string()),
-                             "vendor_id": pa.array([], pa.string()),
-                             "original_smiles": pa.array([], pa.string())})
-        return pa.concat_tables(parts)
+            return table.take(pa.array(sel))
+
+        wanted = [pos for pos in range(len(self._chunk_starts)) if cuts[pos + 1] > cuts[pos]]
+        if len(wanted) == 1:
+            return read(wanted[0])
+        if self._readers is None:
+            self._readers = ThreadPoolExecutor(READ_THREADS)
+        return pa.concat_tables(list(self._readers.map(read, wanted)))
