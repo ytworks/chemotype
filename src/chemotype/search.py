@@ -27,6 +27,8 @@ from .queries import QuerySet
 from .reference import IDENTITY, ONE_EDIT, SIMILARITY
 from .threshold import Threshold
 
+PAIRS_PER_WORKER = 25_000_000
+
 _S: dict = {}
 
 
@@ -83,7 +85,7 @@ def _search_shard(shard: int) -> dict:
     sh = index.open_shard(shard)
     name = keys.shard_name(shard)
     task = f"search-{name}"
-    stats = {"shard": shard, "scaffolds": sh.n_keys, "pairs_evaluated": 0, "pairs_possible": 0,
+    stats = {"shard": shard, "scaffolds": sh.n_keys, "pairs_within_bounds": 0, "pairs_possible": 0,
              "gpu_blocks_on_cpu": 0}
 
     if engine == "reference":
@@ -114,7 +116,7 @@ def _kernel_shard(sh, ctx: SearchContext, engine: str, stats: dict):
         stats["pairs_possible"] += (hi - lo) * len(ref_ids)
         for aj in a:
             b_lo, b_hi = thr.bounds(int(aj))
-            stats["pairs_evaluated"] += int(sh.popstart[code, min(b_hi, 2048) + 1] - sh.popstart[code, min(b_lo, 2049)])
+            stats["pairs_within_bounds"] += int(sh.popstart[code, min(b_hi, 2048) + 1] - sh.popstart[code, min(b_lo, 2049)])
         if engine == "gpu":
             from . import kernel_gpu
             r, t, c = kernel_gpu.similarity_hits(targets, b, ref_words, a, thr, stats=stats)
@@ -243,6 +245,9 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
         from . import kernel_gpu
         kernel_gpu.require_device()
         workers = 1  # one device; tiles are streamed from this process
+    # Starting a worker costs about as much as scoring tens of millions of pairs.
+    pairs = index.manifest["counts"]["unique_scaffolds"] * len(qs.keys)
+    workers = max(1, min(workers, 1 + pairs // PAIRS_PER_WORKER))
     state = {"command": "search", "queries": qs.digest, "index": index.digest,
              "run": run_cfg.digest, "engine": engine}
     out, resumed = manifest.prepare_output(out, state, force)
@@ -267,7 +272,7 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
     results = list(stage["results"].values())
     work = {
         "pairs_possible": sum(r["pairs_possible"] for r in results),
-        "pairs_evaluated": sum(r["pairs_evaluated"] for r in results),
+        "pairs_within_bounds": sum(r["pairs_within_bounds"] for r in results),
         "gpu_blocks_on_cpu": sum(r["gpu_blocks_on_cpu"] for r in results),
     }
     counts = runs.finish_run(out, qs, run_id, hit_parts, edit_parts, sum_members=False, extra={

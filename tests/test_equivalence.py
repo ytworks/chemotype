@@ -294,3 +294,18 @@ def test_export_and_verify_do_not_hold_every_shard_open(capsys, built, tmp_path)
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
     assert exp["rows_written"] == exp["compound_rows"] > 0
     assert ver["failed"] == 0 and ver["skipped"] == 0 and deep["failed"] == 0
+
+
+def test_automatic_chunk_size_survives_resume_with_other_worker_count(capsys, tmp_path, monkeypatch):
+    rows = [["x", f"V{i}", smi] for i, smi in enumerate(molgen.molecules(8, 30000))]
+    write_tsv(tmp_path / "ext.tsv", ["source_id", "vendor_id", "smiles"], rows)
+    write_catalog(tmp_path / "catalog.json", [{"path": "ext.tsv"}])
+    argv = ["build", "--catalog", tmp_path / "catalog.json", "--out", tmp_path / "index"]
+    monkeypatch.setenv(parallel.FAULT_ENV, "2")
+    scaf(capsys, *argv, "--workers", 1, expect_ok=False)
+    monkeypatch.delenv(parallel.FAULT_ENV)
+    # One worker sized the chunks at 7500 rows; two workers alone would pick 5000.
+    res = scaf(capsys, *argv, "--workers", 2)
+    assert res["resumed"] is True and res["tasks_reused"] == 2 and res["chunk_rows"] == 7500
+    assert res["input_rows"] == 30000
+    assert scaf(capsys, "verify", tmp_path / "index", "--deep")["failed"] == 0

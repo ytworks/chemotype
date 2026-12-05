@@ -38,6 +38,11 @@ TABLES = {
         "columns": {"input_row": "uint64", "seed_id": "string", "original_smiles": "string",
                     "error": "string, one of reject_reasons"},
     },
+    "queries/query_edits.parquet": {
+        "row": "one scaffold key reachable from a ring reference by one edit (all rules, enumerated at cluster time)",
+        "columns": {"group_index": "uint32", "rule": "string", "source_ref": "uint32, ref_id of the source",
+                    "edited_key": "string, kind RING"},
+    },
     "index/catalog_rows/chunk-NNNNNN.parquet": {
         "row": "one external input row (valid or not)",
         "order": ["row_id"],

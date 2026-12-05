@@ -121,7 +121,8 @@ Rows that were not searched are in `rejected/` with `error` one of `EMPTY`, `PAR
 
 ## Sizing
 
-`--workers N` (default: all CPUs). `--chunk-rows` is the work and resume unit for TSV
-(default 200000). A single `.gz` file is decompressed by one reader and must be re-read
+`--workers N` (default: all CPUs; small jobs automatically use fewer processes).
+`--chunk-rows` is the work and resume unit for TSV; by default it is sized from the input
+(5000 to 200000 rows) so every worker gets several chunks. A single `.gz` file is decompressed by one reader and must be re-read
 from the start on resume; split large inputs or use plain TSV/Parquet for the best
 throughput. `search --engine reference` is an all-pairs oracle for small data only.

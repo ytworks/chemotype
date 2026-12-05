@@ -215,6 +215,7 @@ def run_staged(out: Path, ledger: manifest.Ledger, stage: str, tasks: list[tuple
             results[task_id] = record["result"]
     reused = len(results)
     total = len(tasks)
+    workers = max(1, min(workers, total - reused))   # never start more processes than tasks
     log(f"{stage}_start", tasks=total, already_done=reused, workers=workers)
     state = {"done": reused, "last": reused}
 
@@ -231,9 +232,11 @@ def run_staged(out: Path, ledger: manifest.Ledger, stage: str, tasks: list[tuple
     return {"results": results, "reused": reused}
 
 
-def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chunk_rows: int = 200_000,
+def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chunk_rows: int | None = None,
               force: bool = False, log=lambda *a, **k: None) -> dict:
-    log("plan_start", files=len(specs))
+    if chunk_rows is None:
+        chunk_rows = io_tables.resolve_chunk_rows(None, specs, workers, out, "build")
+    log("plan_start", files=len(specs), chunk_rows=chunk_rows)
     plan = io_tables.plan_inputs(specs, chunk_rows, CATALOG_COLUMNS)
     n_rows = plan["n_rows"]
     row_dtype = "<u4" if n_rows <= 1 << 32 else "<u8"
@@ -304,5 +307,5 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
     })
     log("published", out=str(out))
     return {"out": str(out), "index_digest": digest, "chem_digest": cfg.digest, "resumed": resumed,
-            "tasks_reused": stage1["reused"] + stage2["reused"],
+            "tasks_reused": stage1["reused"] + stage2["reused"], "chunk_rows": chunk_rows,
             "nonempty_shards": len(shard_files), **counts}

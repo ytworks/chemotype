@@ -127,7 +127,7 @@ def test_cpu_kernel_equals_brute_force():
     a, b = fpbits.popcount_rows(R), fpbits.popcount_rows(T)
     for text in ["0.1", "0.5", "0.75", "1"]:
         thr = Threshold.parse(text)
-        r, t, c = kernel_cpu.similarity_hits(T, b, R, a, thr, block_rows=64)
+        r, t, c = kernel_cpu.similarity_hits(T, b, R, a, thr, tile_refs=7, tile_cells=64)
         got = {(int(i), int(j)): int(k) for i, j, k in zip(r, t, c)}
         want = {}
         for i, rs in enumerate(refs):

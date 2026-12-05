@@ -73,6 +73,10 @@ def _verify_queries(path: Path, mf: dict, deep: bool, checks: _Checks) -> None:
         else:
             bad = sum(1 for key, fp in zip(qs.keys, qs.fps) if chemistry.fingerprint(key) != fp)
             checks.add("fingerprints_recomputed", bad == 0, f"{bad} fingerprints differ" if bad else "")
+            rules = mf.get("edit_rules_enumerated", [])
+            stored = [tuple(row) for row in qs.edit_table(rules)]
+            fresh = queries_mod.compute_edit_table(qs.kinds, qs.keys, qs.group_of_ref, rules)
+            checks.add("edit_table_recomputed", stored == fresh, edited_keys=len(stored))
 
 
 def _verify_index(path: Path, mf: dict, deep: bool, checks: _Checks) -> None:

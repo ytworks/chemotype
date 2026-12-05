@@ -31,7 +31,7 @@ from .queries import QuerySet
 from .reference import IDENTITY, ONE_EDIT, SIMILARITY
 from .threshold import Threshold
 
-SAMPLE_ROWS = 20_000        # rows of the first chunk used to estimate bit frequencies
+SAMPLE_ROWS = 2_000         # rows of the first chunk used to estimate bit frequencies
 BLOCK_SWITCH_RATIO = 0.25   # auto: use block matching when the inverted index would
                             # make more than this fraction of all pairs candidates
 _BAD = "BAD"                # cache marker: key without a usable fingerprint
@@ -282,8 +282,10 @@ def _scan_chunk(payload: dict) -> dict:
 
 
 def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strategy: str = "auto",
-             workers: int = 1, chunk_rows: int = 200_000, cache_size: int = 500_000, force: bool = False,
+             workers: int = 1, chunk_rows: int | None = None, cache_size: int = 500_000, force: bool = False,
              log=lambda *a, **k: None) -> dict:
+    if chunk_rows is None:
+        chunk_rows = io_tables.resolve_chunk_rows(None, specs, workers, out, "scan")
     qs = QuerySet.load(queries_path)
     config.require_runtime_chemistry(qs.manifest["chem"], "queries")
     log("plan_start", files=len(specs))
@@ -358,5 +360,6 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
         "keys_via_block_matching": sum(c["block_keys"] for c in results),
     }
     return {"out": str(out), "run_id": run_id, "mode": "scan", "strategy": strategy, "resumed": resumed,
+            "chunk_rows": chunk_rows,
             "tasks_reused": stage["reused"], "search_threshold": run_cfg.search_threshold.text,
             "edit_rules": list(run_cfg.edit_rules), **compared, **load, **counts}

@@ -32,8 +32,9 @@ _WORKERS = {"flags": ["--workers"], "type": "int", "default": None,
             "help": "Worker processes. Default: all CPUs available to the process."}
 _FORCE = {"flags": ["--force"], "type": "flag",
           "help": "Replace an existing output created by scaf instead of failing or resuming."}
-_CHUNK = {"flags": ["--chunk-rows"], "type": "int", "default": 200000,
-          "help": "Rows per work unit (and per resume unit) for TSV inputs."}
+_CHUNK = {"flags": ["--chunk-rows"], "type": "int", "default": None,
+          "help": "Rows per work unit (and per resume unit) for TSV inputs. Default: sized from the "
+                  "input so every worker gets several chunks, between 5000 and 200000."}
 _RUN_CONFIG = {"flags": ["--config"], "type": "path", "default": None,
                "help": "run.yml. Defaults: search_threshold \"0.75\", edit_rules []."}
 _THRESHOLD = {"flags": ["--threshold"], "type": "str", "default": None,
@@ -54,7 +55,8 @@ COMMANDS = [
             {"flags": ["--out"], "type": "path", "required": True, "help": "Output directory (queries artifact)."},
             _FORCE,
         ],
-        "writes": ["query_members.parquet", "query_scaffolds.parquet", "rejected.parquet", "manifest.json"],
+        "writes": ["query_members.parquet", "query_scaffolds.parquet", "query_edits.parquet",
+                   "rejected.parquet", "manifest.json"],
     },
     {
         "name": "build",
@@ -235,7 +237,7 @@ def _cmd_cluster(args, log):
 def _cmd_build(args, log):
     from .config import load_catalog, load_chem_config
     from .index_build import run_build
-    if args.chunk_rows < 1:
+    if args.chunk_rows is not None and args.chunk_rows < 1:
         raise ScafError("USAGE", "--chunk-rows must be at least 1")
     return run_build(load_catalog(args.catalog), load_chem_config(args.config), args.out,
                      workers=_workers(args), chunk_rows=args.chunk_rows, force=args.force, log=log)
@@ -250,7 +252,7 @@ def _cmd_search(args, log):
 def _cmd_scan(args, log):
     from .config import load_catalog
     from .scan import run_scan
-    if args.chunk_rows < 1:
+    if args.chunk_rows is not None and args.chunk_rows < 1:
         raise ScafError("USAGE", "--chunk-rows must be at least 1")
     return run_scan(args.queries, load_catalog(args.catalog), _run_config(args), args.out,
                     strategy=args.strategy, workers=_workers(args), chunk_rows=args.chunk_rows,

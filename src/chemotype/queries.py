@@ -5,6 +5,8 @@ Files written to the output directory:
     query_members.parquet    one row per valid seed: its group, its scaffold key
     query_scaffolds.parquet  one row per unique reference scaffold, with fingerprint
     rejected.parquet         seeds that could not be used, with the reason
+    query_edits.parquet      scaffold keys reachable from the ring references by each
+                             edit rule (computed once here; rules are chosen per search)
     manifest.json            settings, input checksum, counts (written last)
 """
 
@@ -24,6 +26,7 @@ from .errors import ScafError
 MEMBERS = "query_members.parquet"
 SCAFFOLDS = "query_scaffolds.parquet"
 REJECTED = "rejected.parquet"
+EDITS = "query_edits.parquet"
 
 
 def run_cluster(seeds_path, cfg: ChemConfig, out, force: bool = False, log=None) -> dict:
@@ -115,9 +118,18 @@ def run_cluster(seeds_path, cfg: ChemConfig, out, force: bool = False, log=None)
         "original_smiles": pa.array([r[2] for r in rejected], pa.string()),
         "error": pa.array([r[3] for r in rejected], pa.string()),
     })
+    edit_rows = compute_edit_table([kind for _, _, _, kind in unique], [key for _, _, key, _ in unique],
+                                   group_of_ref, edits.RULES)
+    edits_table = pa.table({
+        "group_index": pa.array([r[0] for r in edit_rows], pa.uint32()),
+        "rule": pa.array([r[1] for r in edit_rows], pa.string()),
+        "source_ref": pa.array([r[2] for r in edit_rows], pa.uint32()),
+        "edited_key": pa.array([r[3] for r in edit_rows], pa.string()),
+    })
     manifest.write_parquet_atomic(scaffolds, out / SCAFFOLDS)
     manifest.write_parquet_atomic(members, out / MEMBERS)
     manifest.write_parquet_atomic(rejected_table, out / REJECTED)
+    manifest.write_parquet_atomic(edits_table, out / EDITS)
 
     by_kind = {kind: int((kind_codes == chem.KIND_CODE[kind]).sum()) for kind in chem.KINDS}
     sizes = np.bincount(group_of_ref, minlength=len(group_ids))
@@ -131,6 +143,7 @@ def run_cluster(seeds_path, cfg: ChemConfig, out, force: bool = False, log=None)
         "groups": len(group_ids),
         "largest_group_scaffolds": int(sizes.max()),
         "singleton_groups": int((sizes == 1).sum()),
+        "edited_keys": len(edit_rows),
     }
     digest = manifest.digest_obj({
         "chem": cfg.digest,
@@ -145,7 +158,8 @@ def run_cluster(seeds_path, cfg: ChemConfig, out, force: bool = False, log=None)
         "inputs": io_tables.input_identity(plan),
         "group_id_width": width,
         "counts": counts_json,
-        "files": {name: manifest.sha256_file(out / name) for name in (MEMBERS, SCAFFOLDS, REJECTED)},
+        "edit_rules_enumerated": list(edits.RULES),
+        "files": {name: manifest.sha256_file(out / name) for name in (MEMBERS, SCAFFOLDS, REJECTED, EDITS)},
     })
     return {"out": str(out), "queries_digest": digest, "chem_digest": cfg.digest,
             "cluster_threshold": cfg.cluster_threshold.text, **counts_json}
@@ -197,15 +211,36 @@ class QuerySet:
                    counts=fpbits.popcount_rows(words), fps=fps)
 
     def edit_table(self, rules) -> list[tuple[int, str, int, str]]:
-        """All single edits of the ring references: (group, rule, source ref, edited key).
+        """Single edits of the ring references for the enabled rules.
 
-        Sorted and deduplicated. Edited keys are always of kind RING.
+        Rows are (group, rule, source ref, edited key), sorted and unique;
+        edited keys are always of kind RING. Read from the table written by
+        `scaf cluster`.
         """
-        rows = set()
-        for rule in rules:
-            for ref, (kind, key) in enumerate(zip(self.kinds, self.keys)):
-                if kind != chem.KIND_RING:
-                    continue
-                for edited in edits.enumerate_edits(rule, key):
-                    rows.add((int(self.group_of_ref[ref]), rule, ref, edited))
-        return sorted(rows, key=lambda r: (r[0], r[1], r[2], r[3].encode("utf-8")))
+        rules = set(rules)
+        if not rules:
+            return []
+        missing = rules - set(self.manifest.get("edit_rules_enumerated", []))
+        if missing:
+            raise ScafError("CONFIG_MISMATCH",
+                            f"the queries directory has no edits for rule(s) {sorted(missing)}",
+                            hint="Recreate it with `scaf cluster` using this version of scaf.")
+        try:
+            table = pq.read_table(self.path / EDITS)
+        except Exception as exc:
+            raise ScafError("INDEX_CORRUPT", f"{self.path / EDITS} is unreadable: {exc}") from exc
+        rows = zip(table["group_index"].to_pylist(), table["rule"].to_pylist(),
+                   table["source_ref"].to_pylist(), table["edited_key"].to_pylist())
+        return [row for row in rows if row[1] in rules]
+
+
+def compute_edit_table(kinds, keys, group_of_ref, rules) -> list[tuple[int, str, int, str]]:
+    """Enumerate (group, rule, source ref, edited key) for every ring reference."""
+    rows = set()
+    for rule in rules:
+        for ref, (kind, key) in enumerate(zip(kinds, keys)):
+            if kind != chem.KIND_RING:
+                continue
+            for edited in edits.enumerate_edits(rule, key):
+                rows.add((int(group_of_ref[ref]), rule, ref, edited))
+    return sorted(rows, key=lambda r: (r[0], r[1], r[2], r[3].encode("utf-8")))

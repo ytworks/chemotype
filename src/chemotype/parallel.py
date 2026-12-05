@@ -30,6 +30,19 @@ class FaultCounter:
             raise InjectedFault(f"{FAULT_ENV}={self.limit} reached")
 
 
+# Each worker is one unit of parallelism. Left alone, every worker would start a
+# BLAS pool and an Arrow pool sized to the whole machine (workers x cores threads).
+_THREAD_ENV = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+
+
+def _worker_init(initializer, initargs) -> None:
+    import pyarrow as pa
+    pa.set_cpu_count(1)
+    pa.set_io_thread_count(1)
+    if initializer:
+        initializer(*initargs)
+
+
 def run_tasks(payloads, func, on_result, workers: int, initializer=None, initargs=()) -> None:
     """Run ``func(payload)`` for every payload and hand each result to ``on_result``.
 
@@ -46,8 +59,21 @@ def run_tasks(payloads, func, on_result, workers: int, initializer=None, initarg
     # spawn, not fork: Arrow and NumPy run threads, and forking a threaded process can deadlock.
     context = multiprocessing.get_context("spawn")
     limit = workers * 2
+    saved = {name: os.environ.get(name) for name in _THREAD_ENV}
+    os.environ.update({name: "1" for name in _THREAD_ENV})   # inherited by the spawned workers
+    try:
+        _run_pool(payloads, func, on_result, workers, context, limit, initializer, initargs)
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _run_pool(payloads, func, on_result, workers, context, limit, initializer, initargs) -> None:
     with ProcessPoolExecutor(max_workers=workers, mp_context=context,
-                             initializer=initializer, initargs=initargs) as pool:
+                             initializer=_worker_init, initargs=(initializer, initargs)) as pool:
         pending = set()
         try:
             for payload in payloads:

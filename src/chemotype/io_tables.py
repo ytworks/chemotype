@@ -241,3 +241,50 @@ def read_all(spec: FileSpec, logical: list[str]) -> tuple[dict, dict[str, list]]
         for name in logical:
             out[name].extend(part[name])
     return plan, out
+
+
+MAX_CHUNK_ROWS = 200_000
+MIN_CHUNK_ROWS = 5_000
+
+
+def estimate_rows(specs: list[FileSpec]) -> int:
+    """Cheap row estimate (exact for Parquet, sampled for TSV). Only used for sizing."""
+    total = 0
+    for spec in specs:
+        path = Path(spec.path)
+        if not path.is_file():
+            continue
+        try:
+            if spec.format == "parquet":
+                total += pq.ParquetFile(spec.path).metadata.num_rows
+                continue
+            opener = gzip.open if spec.compression == "gzip" else open
+            with opener(spec.path, "rb") as f:
+                sample = f.read(1 << 20)
+            lines = max(1, sample.count(b"\n"))
+            size = path.stat().st_size * (5 if spec.compression == "gzip" else 1)
+            total += int(size / (len(sample) / lines)) if sample else 0
+        except Exception:
+            continue
+    return total
+
+
+def auto_chunk_rows(specs: list[FileSpec], workers: int) -> int:
+    """Rows per chunk so that every worker gets several chunks, within fixed bounds."""
+    return max(MIN_CHUNK_ROWS, min(MAX_CHUNK_ROWS, estimate_rows(specs) // (max(1, workers) * 4)))
+
+
+def resolve_chunk_rows(chunk_rows: int | None, specs: list[FileSpec], workers: int, out, command: str) -> int:
+    """Explicit value, else the value of an interrupted run in ``out``, else automatic."""
+    if chunk_rows is not None:
+        return chunk_rows
+    state = Path(out) / "_state.json"
+    if state.exists() and not (Path(out) / "manifest.json").exists():
+        try:
+            import json
+            previous = json.loads(state.read_text(encoding="utf-8"))
+            if previous.get("command") == command and isinstance(previous.get("chunk_rows"), int):
+                return previous["chunk_rows"]
+        except (OSError, ValueError):
+            pass
+    return auto_chunk_rows(specs, workers)
