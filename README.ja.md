@@ -83,8 +83,9 @@ C コンパイラがあればネイティブ CPU カーネルがビルドされ�
 - **Linux x86-64**: 動作確認済み（Docker イメージ、および Python 3.11・3.12・3.13 での
   `pip install .`）。
 - **macOS**: 未確認。骨格の抽出には RDKit の `MurckoDecompose`（固定版 RDKit の macOS arm64
-  向け wheel で失敗することがレビューで報告された）を使っていません。また、分子を読むコマンドはすべて最初に化学処理の
-  自己チェックを行い、誤った結果や空の結果を出す代わりに `CHEMISTRY_BROKEN` で停止します。
+  向け wheel で失敗することがレビューで報告された）を使っていません。また、分子を読む
+  コマンドはすべて最初に化学処理の自己チェックを行い、誤った結果や空の結果を出す代わりに
+  `CHEMISTRY_BROKEN` で停止します。
 - **Windows**: 非対応（CLI が Unix 専用の `resource` モジュールを使うため）。Docker か WSL を
   使ってください。
 
@@ -328,7 +329,76 @@ GPU が有利かどうかはマシン次第です。AVX-512 のコアが多い�
 
 ## 性能
 
-TBD
+現在の `main` から作った Docker イメージで、1 台のホストで測定しました: Intel Xeon Gold 6530
+× 2（64 コア / 128 スレッド、AVX-512）、NVIDIA RTX PRO 6000 Blackwell Server Edition。
+分子は生成したもの（[`benchmarks/`](benchmarks) 参照）で、設定は既定値（閾値 0.65 / 0.75、
+編集規則なし）です。ハードウェアが違えば数値も変わります。
+
+**6,000 万骨格の検索** — 合成骨格 60,000,000 件 × 参照骨格 1,068 件（628 億ペア、
+グループ–骨格ヒット 261,769 件）。エンジンごとにウォームアップ 1 回の後 30 回実行し、
+起動から結果の書き込みまで CLI 全体の時間を測りました。
+
+| エンジン | p50 | p95 | スコア計算速度 |
+|---|---|---|---|
+| `cpu`（128 ワーカー） | 3.13 秒 | 3.21 秒 | 毎秒 290 億ペア |
+| `gpu`（1 台） | 5.41 秒 | 5.80 秒 | 毎秒 150 億ペア |
+| `gpu`（2 台） | 4.37 秒 | 4.63 秒 | 毎秒 200 億ペア |
+
+すべての実行で出力テーブルはバイト単位で一致しました。このホストでは CPU エンジンが最速です。
+どちらが速いかはコア数と命令セットで変わり、`--engine auto` はジョブごとに両方を見積もります。
+
+**1 億行カタログの通し実行** — TSV 16 ファイル、100,000,000 行（うち 400 万行は除外。
+生成器が意図的に不正な行を含めています）、シード 5,000 件 → 参照骨格 2,370 件・1,732 グループ。
+
+| 工程 | 時間 | 速度 | 備考 |
+|---|---|---|---|
+| `build` | 515 秒 | 毎秒 20.0 万行 | 一意な骨格 32.2 万件、索引 1.6 GB、一時ディスク最大 3.2 GB、最大メモリ 171 MB（主プロセス）/ 428 MB（最大のワーカー） |
+| `search`（cpu / gpu） | 1.1 秒 / 2.5 秒 | | グループ–骨格ヒット 21,302 件、グループ–化合物 6,310 万行。出力は一致 |
+| `scan` | 517 秒 | 毎秒 19.9 万行 | `search` と同じテーブル |
+| `export --level compounds` | 70 秒 | 毎秒 90 万行 | 6,310 万行、Parquet 500 MB（1,732 ファイル） |
+| `verify --deep`（索引） | 9 秒 | | 全チェック合格 |
+
+`build` と `scan` の速度は RDKit の処理（ワーカープロセス 1 個あたり毎秒約 1,600 行）で
+決まります。`search` が速いのは、行ではなく一意な骨格を比較するためです。
+
+**1 スレッドのカーネルと FPSim2 の比較** — 上の索引の環骨格 321,977 件 × 参照の環骨格
+2,348 件、閾値 0.75、いずれも 1 スレッド。3 つとも同じ 22,697 件のヒットを返しました。
+
+| 実装 | 時間 | 毎秒ペア数 |
+|---|---|---|
+| scaf ネイティブカーネル（AVX-512） | 2.6 秒 | 2.87 億 |
+| FPSim2 0.7.5（クエリを 1 件ずつ検索。データベース作成時間は含まない） | 14.5 秒 | 5,200 万 |
+| scaf NumPy フォールバック | 40.6 秒 | 1,900 万 |
+
+<details>
+<summary>測定の再現方法</summary>
+
+GPU テストイメージ（`chemotype:gpu-test`）の中で、リポジトリのルートから実行します。
+このイメージには `benchmarks/` と `tests/` の分子生成器が入っています。
+
+```sh
+python benchmarks/make_catalog.py --rows 100000000 --seeds 5000 --files 16 --out cat100m
+scaf cluster --seeds cat100m/seeds.tsv --out q5000
+scaf build   --catalog cat100m/catalog.json --out idx100m
+scaf search  --queries q5000 --index idx100m --engine cpu --out run_cpu   # --engine gpu も同様
+scaf scan    --queries q5000 --catalog cat100m/catalog.json --out run_scan
+scaf export  --run run_cpu --level compounds --out hits
+scaf verify  --deep idx100m
+
+head -n 2001 cat100m/seeds.tsv > seeds2000.tsv            # シード 2,000 件 → 骨格 1,068 件
+scaf cluster --seeds seeds2000.tsv --out q2000
+python benchmarks/make_synthetic_index.py --base-index idx100m --scaffolds 60000000 --out idx60m
+python benchmarks/bench.py --repeats 30 --warmup 1 -- \
+  search --queries q2000 --index idx60m --engine cpu --out run60       # gpu: --engine gpu --gpu-devices 0（または 0,1）
+
+pip install fpsim2
+python benchmarks/compare_fpsim2.py --index idx100m --queries q5000 --threshold 0.75 --out fpsim2
+```
+
+合成索引は実在の骨格のフィンガープリントから数ビットを反転させたもので、検索と検証は
+できますが、書き出す化合物はありません。ディスクを約 18 GB 使います。
+
+</details>
 
 ## 開発
 

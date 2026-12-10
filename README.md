@@ -86,9 +86,9 @@ active.
 - **Linux x86-64**: tested — the Docker images, and `pip install .` with Python 3.11, 3.12
   and 3.13.
 - **macOS**: not tested. Scaffolds are extracted without RDKit's `MurckoDecompose`, which
-  a reviewer saw fail in the macOS arm64 wheel of the pinned RDKit, and every command that reads molecules first
-  runs a chemistry self-check that stops with `CHEMISTRY_BROKEN` instead of producing a
-  wrong or empty result.
+  a reviewer saw fail in the macOS arm64 wheel of the pinned RDKit, and every command that
+  reads molecules first runs a chemistry self-check that stops with `CHEMISTRY_BROKEN`
+  instead of producing a wrong or empty result.
 - **Windows**: not supported (the CLI uses the Unix-only `resource` module). Use Docker or
   WSL.
 
@@ -336,7 +336,80 @@ bits and reads the external files once. Both produce the same run directory.
 
 ## Performance
 
-TBD
+Measured on one host with the Docker images built from the current `main`: 2 × Intel Xeon
+Gold 6530 (64 cores / 128 threads, AVX-512) and NVIDIA RTX PRO 6000 Blackwell Server
+Edition GPUs. The molecules are generated (see [`benchmarks/`](benchmarks)); default
+settings (thresholds 0.65 / 0.75, no edit rules). Expect different numbers on other
+hardware.
+
+**Searching 60 million scaffolds** — 60,000,000 synthetic scaffolds × 1,068 reference
+scaffolds (62.8 billion pairs, 261,769 group–scaffold hits). 30 runs per engine after one
+warm-up, timing the whole CLI invocation including start-up and writing the results:
+
+| Engine | p50 | p95 | Scoring rate |
+|---|---|---|---|
+| `cpu`, 128 workers | 3.13 s | 3.21 s | 29 billion pairs/s |
+| `gpu`, 1 device | 5.41 s | 5.80 s | 15 billion pairs/s |
+| `gpu`, 2 devices | 4.37 s | 4.63 s | 20 billion pairs/s |
+
+All runs wrote byte-identical tables. On this host the CPU engine is the fastest; the
+balance depends on the number of cores and their instruction set, and `--engine auto`
+estimates both for each job.
+
+**A 100-million-row catalog, end to end** — 16 TSV files, 100,000,000 rows (4.0 million
+of them rejected; the generator includes invalid rows on purpose), 5,000 seeds →
+2,370 reference scaffolds in 1,732 groups:
+
+| Step | Time | Rate | Notes |
+|---|---|---|---|
+| `build` | 515 s | 200,000 rows/s | 322,000 unique scaffolds; index 1.6 GB; peak temporary disk 3.2 GB; peak memory 171 MB (main), 428 MB (largest worker) |
+| `search`, cpu / gpu | 1.1 s / 2.5 s | | 21,302 group–scaffold hits, 63.1 million group–compound rows; byte-identical |
+| `scan` | 517 s | 199,000 rows/s | same tables as `search` |
+| `export --level compounds` | 70 s | 900,000 rows/s | 63.1 million rows, 500 MB of Parquet in 1,732 files |
+| `verify --deep` (index) | 9 s | | all checks pass |
+
+`build` and `scan` are bound by RDKit (about 1,600 rows/s per worker process). `search`
+is fast because it compares unique scaffolds, not rows.
+
+**Single-thread kernel vs. FPSim2** — the 321,977 ring scaffolds of that index ×
+2,348 ring reference scaffolds at threshold 0.75, one thread each; all three find the same
+22,697 hits:
+
+| Implementation | Time | Pairs/s |
+|---|---|---|
+| scaf native kernel (AVX-512) | 2.6 s | 287 million |
+| FPSim2 0.7.5 (one query at a time; database build not included) | 14.5 s | 52 million |
+| scaf NumPy fallback | 40.6 s | 19 million |
+
+<details>
+<summary>Reproducing these numbers</summary>
+
+Run from the repository root inside the GPU test image (`chemotype:gpu-test`), which
+contains `benchmarks/` and the molecule generator in `tests/`:
+
+```sh
+python benchmarks/make_catalog.py --rows 100000000 --seeds 5000 --files 16 --out cat100m
+scaf cluster --seeds cat100m/seeds.tsv --out q5000
+scaf build   --catalog cat100m/catalog.json --out idx100m
+scaf search  --queries q5000 --index idx100m --engine cpu --out run_cpu   # and --engine gpu
+scaf scan    --queries q5000 --catalog cat100m/catalog.json --out run_scan
+scaf export  --run run_cpu --level compounds --out hits
+scaf verify  --deep idx100m
+
+head -n 2001 cat100m/seeds.tsv > seeds2000.tsv            # 2,000 seeds → 1,068 scaffolds
+scaf cluster --seeds seeds2000.tsv --out q2000
+python benchmarks/make_synthetic_index.py --base-index idx100m --scaffolds 60000000 --out idx60m
+python benchmarks/bench.py --repeats 30 --warmup 1 -- \
+  search --queries q2000 --index idx60m --engine cpu --out run60       # gpu: --engine gpu --gpu-devices 0 (or 0,1)
+
+pip install fpsim2
+python benchmarks/compare_fpsim2.py --index idx100m --queries q5000 --threshold 0.75 --out fpsim2
+```
+
+The synthetic index takes the fingerprints of real scaffolds and flips a few bits, so it
+can be searched and verified but has no compounds to export. It needs about 18 GB of disk.
+
+</details>
 
 ## Development
 
