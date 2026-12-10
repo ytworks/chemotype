@@ -1,7 +1,7 @@
 # chemotype
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 ![RDKit 2026.09.3](https://img.shields.io/badge/RDKit-2026.09.3-green.svg)
 
 English | [日本語](README.ja.md)
@@ -64,7 +64,7 @@ The GPU image needs an NVIDIA driver that supports CUDA 12 and the
 
 ### pip
 
-Python 3.10 or newer:
+Python 3.11 or newer (the pinned RDKit has no wheels for 3.10):
 
 ```sh
 git clone https://github.com/ytworks/chemotype.git
@@ -80,6 +80,17 @@ indexes made with different RDKit versions are refused together.
 With a C compiler present, the native CPU kernel is built; without one the install still
 succeeds and `scaf` falls back to a slower NumPy kernel. `scaf doctor` shows which is
 active.
+
+### Supported platforms
+
+- **Linux x86-64**: tested — the Docker images, and `pip install .` with Python 3.11, 3.12
+  and 3.13.
+- **macOS**: not tested. Scaffolds are extracted without RDKit's `MurckoDecompose`, which
+  a reviewer saw fail in the macOS arm64 wheel of the pinned RDKit, and every command that reads molecules first
+  runs a chemistry self-check that stops with `CHEMISTRY_BROKEN` instead of producing a
+  wrong or empty result.
+- **Windows**: not supported (the CLI uses the Unix-only `resource` module). Use Docker or
+  WSL.
 
 ### Check the installation
 

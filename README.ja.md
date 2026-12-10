@@ -1,7 +1,7 @@
 # chemotype
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 ![RDKit 2026.09.3](https://img.shields.io/badge/RDKit-2026.09.3-green.svg)
 
 [English](README.md) | 日本語
@@ -62,7 +62,7 @@ GPU 版には、CUDA 12 に対応した NVIDIA ドライバと
 
 ### pip
 
-Python 3.10 以上:
+Python 3.11 以上（固定している版の RDKit には 3.10 用の wheel がありません）:
 
 ```sh
 git clone https://github.com/ytworks/chemotype.git
@@ -77,6 +77,16 @@ queries と index は組み合わせられません。
 
 C コンパイラがあればネイティブ CPU カーネルがビルドされます。無くてもインストールは成功し、
 遅い NumPy カーネルで動きます。どちらが有効かは `scaf doctor` で分かります。
+
+### 対応プラットフォーム
+
+- **Linux x86-64**: 動作確認済み（Docker イメージ、および Python 3.11・3.12・3.13 での
+  `pip install .`）。
+- **macOS**: 未確認。骨格の抽出には RDKit の `MurckoDecompose`（固定版 RDKit の macOS arm64
+  向け wheel で失敗することがレビューで報告された）を使っていません。また、分子を読むコマンドはすべて最初に化学処理の
+  自己チェックを行い、誤った結果や空の結果を出す代わりに `CHEMISTRY_BROKEN` で停止します。
+- **Windows**: 非対応（CLI が Unix 専用の `resource` モジュールを使うため）。Docker か WSL を
+  使ってください。
 
 ### 動作確認
 
