@@ -9,7 +9,7 @@ description = "Scaffold clustering and similarity search over large SMILES catal
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"   # the pinned RDKit has no wheels for 3.10
 dependencies = [
     # The RDKit version is part of the chemistry digest: queries and indexes built
     # with different versions refuse to be combined. Bump deliberately.
