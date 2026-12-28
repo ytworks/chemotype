@@ -273,7 +273,7 @@ def _scan_chunk(payload: dict) -> dict:
         manifest.write_parquet_atomic(pa.table({
             "row_id": pa.array(cols6[0], pa.uint64()), "source_id": pa.array(cols6[1], pa.string()),
             "vendor_id": pa.array(cols6[2], pa.string()), "original_smiles": pa.array(cols6[3], pa.string()),
-            "kind": pa.array(cols6[4], pa.string()), "target_key": pa.array(cols6[5], pa.string()),
+            "kind": pa.array(cols6[4], pa.string()), "target_key": pa.array(cols6[5], pa.large_string()),
         }), out / outputs[-1], row_group_size=runs.HIT_ROWS_GROUP)
     if edit_rows:
         outputs.append(f"_parts/{name}.edits.parquet")

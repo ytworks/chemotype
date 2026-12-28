@@ -41,7 +41,8 @@ LAYOUTS = {
     },
     "build": {
         "files": set(),
-        "dirs": {TASKS: r"(chunk-\d{6}|shard-[0-9a-f]{2})\.json", "spill": r"chunk-\d{6}\.arrow",
+        "dirs": {TASKS: r"(chunk-\d{6}|shard-[0-9a-f]{2})\.json",
+                 "spill": r"chunk-\d{6}\.(arrow|rejected\.parquet)|shard-[0-9a-f]{2}\.rejected\.bin",
                  "catalog_rows": _CHUNK_PARQUET, "rejected": _CHUNK_PARQUET},
         "shards": True,
         "work_dir": "spill",
@@ -309,11 +310,11 @@ def removable(out: Path) -> tuple[bool, list[str]]:
                 foreign.append(name)
                 continue
             pattern = layout["dirs"][name]
-            regex = re.compile(f"^{pattern}$") if pattern else None
+            regex = re.compile(pattern) if pattern else None
             check_registered = published and name in ("catalog_rows", "rejected", "hit_rows")
             for child in sorted(entry.iterdir(), key=lambda e: e.name):
                 rel = f"{name}/{child.name}"
-                ok = accept(child, rel, lambda base, n=name: regex is not None and bool(regex.match(base)) and (
+                ok = accept(child, rel, lambda base, n=name: regex is not None and bool(regex.fullmatch(base)) and (
                     not check_registered or f"{n}/{base}" in registered))
                 if not ok:
                     foreign.append(rel)

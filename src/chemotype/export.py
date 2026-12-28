@@ -33,8 +33,8 @@ WINDOW_ROWS = 2_000_000
 COMPOUND_SCHEMA = pa.schema([
     ("group_id", pa.string()), ("row_id", pa.uint64()), ("source_id", pa.string()),
     ("vendor_id", pa.string()), ("original_smiles", pa.string()), ("kind", pa.string()),
-    ("target_key", pa.string()), ("reasons", pa.uint8()), ("reason_names", pa.string()),
-    ("score_num", pa.uint32()), ("score_den", pa.uint32()), ("best_reference_key", pa.string()),
+    ("target_key", pa.large_string()), ("reasons", pa.uint8()), ("reason_names", pa.string()),
+    ("score_num", pa.uint32()), ("score_den", pa.uint32()), ("best_reference_key", pa.large_string()),
 ])
 _HIT_COLUMNS = ["kind", "target_key", "reasons", "reason_names", "score_num", "score_den",
                 "best_reference_key"]
@@ -431,7 +431,7 @@ def _scan_rows(run: Path, hit_index: runs.HitIndex, hits: dict, window: list, ch
         elif not bulk:
             add_ranges(w, 0, last)
     if bulk:
-        key_array = pa.array(unique_keys, pa.string())
+        key_array = pa.array(unique_keys, pa.large_string())
         flat = np.array([w for key in unique_keys for w in pieces_of_key[key]], dtype=np.int64)
         per_key = np.array([len(pieces_of_key[key]) for key in unique_keys], dtype=np.int64)
         key_start = np.concatenate(([0], np.cumsum(per_key)))[:-1]
