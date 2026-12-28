@@ -44,16 +44,18 @@ LAYOUTS = {
         "dirs": {TASKS: r"(chunk-\d{6}|shard-[0-9a-f]{2})\.json", "spill": r"chunk-\d{6}\.arrow",
                  "catalog_rows": _CHUNK_PARQUET, "rejected": _CHUNK_PARQUET},
         "shards": True,
-        "removed_before_publish": {"spill"},
+        "work_dir": "spill",
     },
     "search": {
         "files": {"group_hits.parquet", "edit_evidence.parquet", "group_counts.parquet"},
         "dirs": {TASKS: r"search-[0-9a-f]{2}\.json", "_parts": r"[0-9a-f]{2}\.(hits|edits)\.parquet"},
+        "work_dir": "_parts",
     },
     "scan": {
         "files": {"group_hits.parquet", "edit_evidence.parquet", "group_counts.parquet", "hit_index.arrow"},
         "dirs": {TASKS: r"scan-chunk-\d{6}\.json", "_parts": r"chunk-\d{6}\.(hits|edits)\.parquet",
                  "hit_rows": _CHUNK_PARQUET, "rejected": _CHUNK_PARQUET},
+        "work_dir": "_parts",
     },
 }
 COMMAND_OF_ARTIFACT = {"queries": "cluster", "index": "build"}      # runs: their manifest's "mode"
@@ -218,6 +220,27 @@ def _command_of(manifest_data: dict | None, state_data: dict | None) -> str | No
     return None
 
 
+def _registered_work_file(out: Path, command: str, path: Path, version: int) -> bool:
+    """Prove ownership of one intermediate, even after some siblings were removed."""
+    pattern = LAYOUTS[command]["dirs"][path.parent.name]
+    if path.is_symlink() or not path.is_file() or not re.fullmatch(pattern, path.name):
+        return False
+    stem = path.name.split(".", 1)[0]
+    task = stem if command == "build" else f"{command}-{stem}"
+    record_path = out / TASKS / f"{task}.json"
+    if (out / TASKS).is_symlink() or record_path.is_symlink():
+        return False
+    try:
+        # Ledger.get needs every output to exist, which is false midway through cleanup.
+        record = read_json(record_path)
+        rel = f"{path.parent.name}/{path.name}"
+        return (isinstance(record, dict) and record.get("task") == task
+                and record.get("format_version") == version and isinstance(record.get("outputs"), dict)
+                and rel in record["outputs"] and record["outputs"][rel] == sha256_file(path))
+    except (OSError, ValueError):
+        return False
+
+
 def removable(out: Path) -> tuple[bool, list[str]]:
     """May --force delete this directory? Returns (it is scaf's, paths that are not).
 
@@ -228,8 +251,8 @@ def removable(out: Path) -> tuple[bool, list[str]]:
 
     * names are checked against that command's layout, not against the union of all
       commands (a queries file inside an index is foreign);
-    * a published artifact holds exactly what its manifest lists, and no temporary
-      files at all;
+    * a published artifact may still have ledger-backed work files if cleanup
+      stopped before the state file was removed;
     * an unpublished one may hold temporary files, but only scaf's own form of them
       (".<valid name>.tmp" or ".<valid name>.tmp-<pid>");
     * symbolic links are never scaf's.
@@ -237,13 +260,13 @@ def removable(out: Path) -> tuple[bool, list[str]]:
     manifest_data = _read_own(out / MANIFEST) if (out / MANIFEST).exists() else None
     state_data = _read_own(out / STATE) if (out / STATE).exists() else None
     command = _command_of(manifest_data, state_data)
-    own = command is not None and (
-        bool(manifest_data and manifest_data.get("artifact") in ARTIFACTS)
-        or bool(state_data and state_data.get("command") == command))
-    if not own:
+    if command is None or out.is_symlink():
         return False, []
     layout = LAYOUTS[command]
     published = manifest_data is not None
+    cleaning = (published and state_data is not None and state_data.get("command") == command
+                and state_data.get("format_version") == manifest_data.get("format_version")
+                and isinstance(state_data.get("format_version"), int))
     try:
         registered = _registered_files(manifest_data) if published else None
         listed_files = set(manifest_data.get("files", {})) if published else None
@@ -263,10 +286,25 @@ def removable(out: Path) -> tuple[bool, list[str]]:
             return not published and valid(match.group("base"))
         return valid(path.name)
 
-    top_files = {MANIFEST, STATE} | (layout["files"] & listed_files if published else layout["files"])
+    top_files = layout["files"] & listed_files if published else layout["files"].copy()
+    if published:
+        top_files.add(MANIFEST)
+        if cleaning:
+            top_files.add(STATE)
+    else:
+        top_files.update((MANIFEST, STATE))  # includes .manifest.json.tmp-<pid>
     for entry in sorted(out.iterdir(), key=lambda e: e.name):
         name = entry.name
-        if name in layout["dirs"] and not (published and name in layout.get("removed_before_publish", ())):
+        if name == MANIFEST and not published:
+            foreign.append(name)
+        elif published and name == layout.get("work_dir"):
+            if not cleaning or entry.is_symlink() or not entry.is_dir():
+                foreign.append(name)
+                continue
+            for child in sorted(entry.iterdir()):
+                if not _registered_work_file(out, command, child, manifest_data["format_version"]):
+                    foreign.append(f"{name}/{child.name}")
+        elif name in layout["dirs"]:
             if entry.is_symlink() or not entry.is_dir():
                 foreign.append(name)
                 continue
@@ -373,15 +411,31 @@ def _input_change(previous: dict, state: dict) -> str | None:
     return None
 
 
+def _cleanup_work(out: Path, command: str) -> None:
+    """Delete only the task outputs in the intermediate directory."""
+    work = out / LAYOUTS[command]["work_dir"]
+    if work.is_symlink() or not work.is_dir():
+        return
+    for child in work.iterdir():
+        if _registered_work_file(out, command, child, FORMAT_VERSION):
+            child.unlink()
+    work.rmdir()  # never remove a file that was added by somebody else
+
+
 def publish(out: Path, manifest: dict) -> None:
-    """Publish the artifact: write manifest.json once and drop the working state."""
+    """Commit the manifest before removing anything a resumed task would need."""
     manifest = dict(manifest)
     manifest["tool"] = TOOL
     manifest["format_version"] = FORMAT_VERSION
     write_json_atomic(out / MANIFEST, manifest)
+    # A committed artifact remains usable if cleanup fails. Keep the state until
+    # cleanup finishes so --force can distinguish leftovers from later additions.
+    command = _command_of(manifest, None)
     try:
-        os.remove(out / STATE)
-    except FileNotFoundError:
+        if command and "work_dir" in LAYOUTS[command]:
+            _cleanup_work(out, command)
+        (out / STATE).unlink()
+    except OSError:
         pass
 
 

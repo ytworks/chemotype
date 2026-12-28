@@ -14,7 +14,6 @@ The manifest is published once, after the counts of both stages reconcile.
 
 from __future__ import annotations
 
-import shutil
 import time
 from pathlib import Path
 
@@ -332,7 +331,6 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
         chunk_files[cid] = {kind: outputs[f"{kind}/{name}.parquet"] for kind in ("catalog_rows", "rejected")
                             if f"{kind}/{name}.parquet" in outputs}
     io_tables.check_snapshot(plan)
-    shutil.rmtree(out / "spill")
     manifest.publish(out, {
         "artifact": "index",
         "digest": digest,

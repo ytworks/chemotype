@@ -11,7 +11,6 @@ maximum is still reported.
 
 from __future__ import annotations
 
-import shutil
 import time
 from pathlib import Path
 
@@ -373,7 +372,6 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
                      "external_scaffolds": index.manifest["counts"]["unique_scaffolds"],
                      "external_rows": index.manifest["counts"]["valid_rows"], **work},
     })
-    shutil.rmtree(out / "_parts", ignore_errors=True)
     log("published", out=str(out))
     timings = {"score_s": round(score_s, 3), "write_s": round(time.monotonic() - started - score_s, 3)}
     fresh = not stage["reused"]

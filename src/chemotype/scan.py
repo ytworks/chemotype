@@ -16,7 +16,6 @@ Each worker memoizes the outcome per scaffold key, including "no hit".
 
 from __future__ import annotations
 
-import shutil
 import time
 from pathlib import Path
 
@@ -373,7 +372,6 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
         "compared": compared,
         "chunks": chunk_files,
     }, extra_files=(runs.HIT_INDEX,))
-    shutil.rmtree(out / "_parts", ignore_errors=True)
     log("published", out=str(out))
     # Load figures depend on worker count and cache state; they are reported, not persisted.
     unique = sum(c["unique_keys"] for c in results)
