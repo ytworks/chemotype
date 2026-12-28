@@ -203,7 +203,8 @@ def describe(commands: list[dict]) -> dict:
                               "and OUTPUT_EXISTS for interrupted runs.",
             "tsv": "UTF-8 with literal double quotes. Fields containing tab, CR or LF require Parquet export.",
             "identity": "index_digest and run_id cover file contents plus the catalog definition (column "
-                        "mapping, per-file constants) and the chemistry settings",
+                        "mapping, per-file constants) and the chemistry settings. The chemistry digest "
+                        "includes the format version, so a format upgrade changes these identifiers.",
             "resume": "until manifest.json is published, rerun build/search/scan with identical inputs and "
                       "settings to reuse finished tasks. After publication, use inspect and verify even if "
                       "cleanup was interrupted.",

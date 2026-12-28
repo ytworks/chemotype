@@ -275,8 +275,10 @@ decides from estimates.
   Run `scaf verify DIR --deep` to check the files.
 - **Upgrading to format v3.** Index and run scaffold keys now use 64-bit Arrow offsets.
   Recreate older queries, indexes and runs from the original inputs in new directories,
-  or use `--force` to replace them. Finish any interrupted v2 work with the old version
-  if you need its results. Existing TSV and Parquet exports remain usable.
+  or use `--force` to replace them. The format number contributes to the chemistry digest,
+  so rebuilding the same inputs changes the query and index digests and the `run_id`.
+  Finish any interrupted v2 work with the old version if you need its results.
+  Existing TSV and Parquet exports remain usable.
 - **Inputs are snapshots**: a file that changes while it is read stops the command with
   `CHECKSUM_CHANGED` before anything is published.
 - **Deterministic**: same inputs and settings give byte-identical tables.

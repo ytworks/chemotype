@@ -26,6 +26,8 @@ when one is usable).
   keys. Recreate older queries, indexes and runs from the inputs in new directories or
   with `--force`. A different format returns `INDEX_CORRUPT` when published and
   `OUTPUT_EXISTS` when interrupted. Use the original version to finish an older run.
+  The format number contributes to the chemistry digest, so query and index digests
+  and `run_id` change across formats even with identical inputs.
 - **Inputs are snapshots.** Do not modify an input file while a command is reading it: the
   command stops with `CHECKSUM_CHANGED` and publishes nothing. Restore the file and rerun the
   same command; it resumes from the chunks that were verified.
