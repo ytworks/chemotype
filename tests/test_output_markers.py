@@ -37,3 +37,43 @@ def test_invalid_manifest_cannot_identify_a_command(tmp_path, capsys, data):
         manifest.prepare_output(tmp_path, {"command": "build"}, force=True)
     assert error.value.code == "OUTPUT_EXISTS"
     assert path.read_text() == json.dumps(data)
+
+
+@pytest.mark.parametrize("command", ["build", "scan"])
+@pytest.mark.parametrize("number", [999999, 1000000])
+def test_force_handles_wide_chunk_numbers(tmp_path, command, number):
+    out, _ = manifest.prepare_output(tmp_path / "out", {"command": command}, False)
+    name = f"chunk-{number:06d}"
+    task = name if command == "build" else f"scan-{name}"
+    intermediate = f"spill/{name}.arrow" if command == "build" else f"_parts/{name}.hits.parquet"
+    rows = "catalog_rows" if command == "build" else "hit_rows"
+    for rel in [f"_tasks/{task}.json", intermediate, f"{rows}/{name}.parquet", f"rejected/{name}.parquet"]:
+        (out / rel).parent.mkdir(exist_ok=True)
+        (out / rel).touch()
+    assert manifest.removable(out) == (True, [])
+    (out / intermediate).unlink()
+    (out / intermediate).parent.rmdir()
+    data = {"artifact": "index"} if command == "build" else {"artifact": "run", "mode": "scan"}
+    manifest.publish(out, {**data, "chunks": [{"chunk_id": number, "files": {rows: "", "rejected": ""}}]})
+    assert manifest.removable(out) == (True, [])
+    extra = f"{rows}/chunk-1000001.parquet"
+    (out / extra).touch()
+    assert manifest.removable(out) == (True, [extra])
+
+
+@pytest.mark.parametrize("number", [99999, 100000])
+def test_wide_part_number_in_export_and_journal(tmp_path, number):
+    name = f"G0001.part-{number:05d}.parquet"
+    (tmp_path / name).touch()
+    record = {"artifact": "export", "tool": "scaf", "files": [{"file": name}]}
+    (tmp_path / export.EXPORT_MANIFEST).write_text(json.dumps(record))
+    assert name in export._check_out(tmp_path, True)[1]
+    journal = {"tool": "scaf", "phase": "old", "old": [name], "new": [name]}
+    (tmp_path / export.JOURNAL).write_text(json.dumps(journal))
+    assert export.recover(tmp_path) == "rolled back"
+    assert (tmp_path / name).exists()
+
+
+@pytest.mark.parametrize("name", ["G0001.part-1234.tsv", "G0001.part-000001.tsv", "G0001.part-100000.tsv\n"])
+def test_export_lookalikes_are_not_accepted(name):
+    assert not export._own_name(name)

@@ -82,7 +82,8 @@ def _write_single(table: pa.Table, path: Path, fmt: str) -> None:
     sink.close()
 
 
-_EXPORT_FILE = re.compile(r"^(groups|scaffolds|G\d+(\.part-\d{5})?)\.(parquet|tsv)$")
+# Part numbers are padded to at least five digits, starting at zero.
+_EXPORT_FILE = re.compile(r"(groups|scaffolds|G[0-9]+(\.part-(?:[0-9]{5}|[1-9][0-9]{5,}))?)\.(parquet|tsv)")
 
 
 # Replacing an export happens in steps that can each fail (a full disk, a signal, a
@@ -124,7 +125,7 @@ _rename = os.replace                     # the one renaming primitive (tests inj
 
 
 def _own_name(name: str) -> bool:
-    return bool(_EXPORT_FILE.match(name)) or name == EXPORT_MANIFEST
+    return bool(_EXPORT_FILE.fullmatch(name)) or name == EXPORT_MANIFEST
 
 
 def _own_entry(path: Path, allow_tmp: bool) -> bool:
@@ -304,7 +305,7 @@ def _check_out(out, force: bool) -> tuple[Path, list[str]]:
                         hint="Choose a new or empty --out directory.")
     # Only files that export wrote: listed in its own record and named like export files.
     listed = {str(entry.get("file")) for entry in record.get("files", []) if isinstance(entry, dict)}
-    mine = {name for name in listed if _EXPORT_FILE.match(name)} | {EXPORT_MANIFEST}
+    mine = {name for name in listed if _EXPORT_FILE.fullmatch(name)} | {EXPORT_MANIFEST}
     foreign = sorted(e.name for e in entries if e.name not in mine or e.is_symlink() or not e.is_file())
     if foreign:
         raise ScafError("OUTPUT_EXISTS",

@@ -33,7 +33,9 @@ COMMANDS_WITH_STATE = ("cluster", "build", "search", "scan")
 # only if everything in it, at any depth, is something *that* command writes there: a
 # file of another artifact type (say query_members.parquet copied into an index) or a
 # private file whose name merely looks like a scaf temporary file is in the way.
-_CHUNK_PARQUET = r"chunk-\d{6}\.parquet"
+# :06d is a minimum width. Reject extra leading zeros on wider numbers.
+_CHUNK = r"chunk-(?:[0-9]{6}|[1-9][0-9]{6,})"
+_CHUNK_PARQUET = _CHUNK + r"\.parquet"
 LAYOUTS = {
     "cluster": {
         "files": {"query_members.parquet", "query_scaffolds.parquet", "query_edits.parquet", "rejected.parquet"},
@@ -41,8 +43,8 @@ LAYOUTS = {
     },
     "build": {
         "files": set(),
-        "dirs": {TASKS: r"(chunk-\d{6}|shard-[0-9a-f]{2})\.json",
-                 "spill": r"chunk-\d{6}\.(arrow|rejected\.parquet)|shard-[0-9a-f]{2}\.rejected\.bin",
+        "dirs": {TASKS: rf"({_CHUNK}|shard-[0-9a-f]{{2}})\.json",
+                 "spill": _CHUNK + r"\.(arrow|rejected\.parquet)|shard-[0-9a-f]{2}\.rejected\.bin",
                  "catalog_rows": _CHUNK_PARQUET, "rejected": _CHUNK_PARQUET},
         "shards": True,
         "work_dir": "spill",
@@ -54,7 +56,7 @@ LAYOUTS = {
     },
     "scan": {
         "files": {"group_hits.parquet", "edit_evidence.parquet", "group_counts.parquet", "hit_index.arrow"},
-        "dirs": {TASKS: r"scan-chunk-\d{6}\.json", "_parts": r"chunk-\d{6}\.(hits|edits)\.parquet",
+        "dirs": {TASKS: rf"scan-{_CHUNK}\.json", "_parts": _CHUNK + r"\.(hits|edits)\.parquet",
                  "hit_rows": _CHUNK_PARQUET, "rejected": _CHUNK_PARQUET},
         "work_dir": "_parts",
     },
