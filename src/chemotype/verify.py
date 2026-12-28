@@ -10,14 +10,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import pyarrow.compute as pc
+import pyarrow as pa
 import pyarrow.parquet as pq
 
-from . import chem, fpbits, keys, manifest, queries as queries_mod, runs
+from . import FORMAT_VERSION, chem, fpbits, keys, manifest, queries as queries_mod, runs
 from .errors import ScafError
 from .export import EXPORT_MANIFEST
 from .index import Index
-from .index_build import POP_SLOTS
 from .threshold import Threshold
 
 
@@ -119,7 +118,7 @@ def _verify_index(path: Path, mf: dict, deep: bool, checks: _Checks) -> None:
         name = f"chunk-{chunk['chunk_id']:06d}.parquet"
         try:
             rows = pq.ParquetFile(path / "catalog_rows" / name).metadata.num_rows
-        except Exception:
+        except (OSError, pa.ArrowInvalid):
             missing.append(name)
             continue
         if rows != chunk["n_rows"]:
@@ -139,7 +138,7 @@ def _verify_index(path: Path, mf: dict, deep: bool, checks: _Checks) -> None:
     total_rows = total_keys = 0
     problems: list[str] = []
     seen = np.zeros(counts["input_rows"], dtype=bool) if deep else None
-    duplicates = 0
+    member_ids = invalid_members = 0
     for shard_id in index.shard_ids:
         name = keys.shard_name(shard_id)
         try:
@@ -159,32 +158,37 @@ def _verify_index(path: Path, mf: dict, deep: bool, checks: _Checks) -> None:
         if (d["local_id"].to_numpy() != np.arange(sh.n_keys)).any():
             problems.append(f"{name}: local_id is not the row position")
         lid = np.asarray(sh.fp_lid)
-        if len(np.unique(lid)) != sh.n_keys or (sh.n_keys and int(lid.max()) != sh.n_keys - 1):
+        lid_ok = len(np.unique(lid)) == sh.n_keys and (not sh.n_keys or int(lid.max()) == sh.n_keys - 1)
+        if not lid_ok:
             problems.append(f"{name}: fp_lid is not a permutation")
-        pop = sh.popstart.astype(np.int64)
-        if (np.diff(pop, axis=1) < 0).any() or pop[0, 0] != 0 or pop[1, 0] != pop[0, -1]:
+        pop = sh.popstart
+        pop_ok = (pop[:, 1:] >= pop[:, :-1]).all() and pop[0, 0] == 0 and pop[1, 0] == pop[0, -1]
+        if not pop_ok:
             problems.append(f"{name}: popstart is not monotone")
         if deep:
             if any(keys.shard_of(chem.KINDS[code], key_b) != shard_id for code, key_b in order):
                 problems.append(f"{name}: a key is stored in the wrong shard")
-            bits = fpbits.popcount_rows(np.asarray(sh.words))
-            expected = np.concatenate([sh.on_bits(code) for code in range(len(chem.KINDS))])
-            on_bits = d["on_bits"].to_numpy()
-            if (bits != expected).any() or (bits != on_bits[lid]).any() or (bits < 1).any():
-                problems.append(f"{name}: fingerprint ON counts disagree with popstart/dictionary")
+            if lid_ok and pop_ok:       # these arrays drive indexing and the repeat counts
+                bits = fpbits.popcount_rows(np.asarray(sh.words))
+                expected = np.concatenate([sh.on_bits(code) for code in range(len(chem.KINDS))])
+                on_bits = d["on_bits"].to_numpy()
+                if (bits != expected).any() or (bits != on_bits[lid]).any() or (bits < 1).any():
+                    problems.append(f"{name}: fingerprint ON counts disagree with popstart/dictionary")
             for fname, digest in mf["shards"][name]["files"].items():
                 if manifest.sha256_file(sh.path / fname) != digest:
                     problems.append(f"{name}/{fname}: checksum changed")
             members = np.asarray(sh.members).astype(np.int64)
-            if len(members) and (members.max() >= len(seen) or members.min() < 0):
-                problems.append(f"{name}: member row id out of range")
-            else:
-                duplicates += int(seen[members].sum())
-                seen[members] = True
             per_key_sorted = all((np.diff(members[offsets[i]:offsets[i + 1]]) > 0).all()
                                  for i in range(sh.n_keys))
             if not per_key_sorted:
                 problems.append(f"{name}: member row ids are not ascending within a scaffold")
+            if len(members) and (members.max() >= len(seen) or members.min() < 0):
+                problems.append(f"{name}: member row id out of range")
+                valid = (members >= 0) & (members < len(seen))
+                invalid_members += len(members) - int(valid.sum())
+                members = members[valid]
+            member_ids += len(members)
+            seen[members] = True
         total_rows += int(member_count.sum())
         total_keys += sh.n_keys
     checks.add("shards_consistent", not problems, "; ".join(problems[:5]), shards=len(index.shard_ids))
@@ -194,16 +198,33 @@ def _verify_index(path: Path, mf: dict, deep: bool, checks: _Checks) -> None:
                member_rows=total_rows, valid_rows=counts["ring_rows"] + counts["acyclic_rows"],
                scaffolds=total_keys)
     if deep:
+        # Counting after all writes handles duplicates both within and across shards.
+        distinct_members = int(np.count_nonzero(seen))
+        duplicates = member_ids - distinct_members
         rejected_ids = []
+        invalid_rejected = 0
         for chunk in mf["chunks"]:
             rej = path / "rejected" / f"chunk-{chunk['chunk_id']:06d}.parquet"
             if rej.exists():
-                rejected_ids.append(pq.read_table(rej, columns=["row_id"])["row_id"].to_numpy())
-        rejected_ids = np.concatenate(rejected_ids).astype(np.int64) if rejected_ids else np.zeros(0, np.int64)
-        overlap = int(seen[rejected_ids].sum()) if len(rejected_ids) else 0
-        covered = int(seen.sum()) + len(np.unique(rejected_ids))
+                column = pq.read_table(rej, columns=["row_id"])["row_id"]
+                if not pa.types.is_integer(column.type):
+                    invalid_rejected += len(column)
+                    continue
+                invalid_rejected += column.null_count
+                ids = column.drop_null().to_numpy()
+                valid = (ids >= 0) & (ids < len(seen))
+                invalid_rejected += len(ids) - int(valid.sum())
+                rejected_ids.append(ids[valid].astype(np.int64, copy=False))
+        rejected = np.concatenate(rejected_ids) if rejected_ids else np.zeros(0, np.int64)
+        distinct_rejected = np.unique(rejected)
+        duplicate_rejected = len(rejected) - len(distinct_rejected)
+        overlap = int(seen[distinct_rejected].sum())
+        covered = distinct_members + len(distinct_rejected) - overlap
         checks.add("every_row_in_exactly_one_place",
-                   duplicates == 0 and overlap == 0 and covered == counts["input_rows"],
+                   not (invalid_members or invalid_rejected or duplicates or duplicate_rejected or overlap)
+                   and covered == counts["input_rows"],
+                   invalid_members=invalid_members, invalid_rejected=invalid_rejected,
+                   duplicate_rejected=duplicate_rejected,
                    duplicate_members=duplicates, valid_and_rejected=overlap, rows_covered=covered)
     else:
         checks.skip("every_row_in_exactly_one_place", "needs --deep")
@@ -360,6 +381,8 @@ def run_verify(path, index=None, deep: bool = False, log=lambda *a, **k: None) -
         if exc.code != "INDEX_CORRUPT":
             raise
         checks.add("readable", False, exc.message)
+    except (OSError, pa.ArrowInvalid) as exc:
+        checks.add("readable", False, str(exc))
     failed = [c for c in checks.items if c["ok"] is False]
     result = {"path": str(path), "artifact": artifact, "deep": deep, "checks": checks.items,
               "passed": sum(1 for c in checks.items if c["ok"] is True),
@@ -393,13 +416,24 @@ def run_inspect(path) -> dict:
         return {"path": str(path), "published": True, "artifact": mf.get("artifact"),
                 "manifest": summary, "next_steps": next_steps}
     if (path / EXPORT_MANIFEST).exists():
+        export = manifest.read_marker(path / EXPORT_MANIFEST)
+        if export.get("artifact") != "export":
+            raise ScafError("INPUT_INVALID", f"{path / EXPORT_MANIFEST} does not identify a scaf export")
+        if not isinstance(export.get("files"), list):
+            raise ScafError("INDEX_CORRUPT", f"{path / EXPORT_MANIFEST} has no valid file list")
         return {"path": str(path), "published": True, "artifact": "export",
-                "manifest": manifest.read_json(path / EXPORT_MANIFEST)}
+                "manifest": export}
     if (path / manifest.STATE).exists():
-        state = manifest.read_json(path / manifest.STATE)
+        state = manifest.read_marker(path / manifest.STATE)
+        command = state.get("command")
+        if command not in manifest.COMMANDS_WITH_STATE:
+            raise ScafError("INPUT_INVALID", f"{path / manifest.STATE} does not identify a scaf command")
+        if state.get("format_version") != FORMAT_VERSION:
+            raise ScafError("OUTPUT_EXISTS", f"{path} holds a run interrupted by another version of scaf",
+                            hint="Finish it with the original version or use --force to start over.")
         return {"path": str(path), "published": False, "artifact": None,
-                "interrupted_command": state.get("command"),
+                "interrupted_command": command,
                 "tasks_finished": len(list((path / manifest.TASKS).glob("*.json"))),
-                "next_steps": [f"rerun the same `scaf {state.get('command')}` command to resume, "
+                "next_steps": [f"rerun the same `scaf {command}` command to resume, "
                                "or add --force to start over"]}
     raise ScafError("INPUT_INVALID", f"{path} was not created by scaf (no manifest.json)")

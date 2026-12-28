@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from . import chem, manifest
+from . import chem, io_tables, manifest
 from .errors import ScafError
 from .queries import QuerySet
 from .reference import REASON_NAMES, reason_names
@@ -27,13 +27,13 @@ HIT_INDEX = "hit_index.arrow"
 HIT_ROWS_GROUP = 65536      # rows per Parquet row group in hit_rows files: the unit an export decodes
 
 PART_SCHEMA = pa.schema([
-    ("group_index", pa.uint32()), ("kind_code", pa.uint8()), ("target_key", pa.binary()),
+    ("group_index", pa.uint32()), ("kind_code", pa.uint8()), ("target_key", pa.large_binary()),
     ("score_num", pa.uint32()), ("score_den", pa.uint32()), ("best_ref", pa.uint32()),
     ("reasons", pa.uint8()), ("member_count", pa.uint64()),
     ("shard_id", pa.int16()), ("local_id", pa.uint32()),
 ])
 EDIT_PART_SCHEMA = pa.schema([
-    ("group_index", pa.uint32()), ("kind_code", pa.uint8()), ("target_key", pa.binary()),
+    ("group_index", pa.uint32()), ("kind_code", pa.uint8()), ("target_key", pa.large_binary()),
     ("rule", pa.string()), ("source_ref", pa.uint32()),
 ])
 
@@ -73,7 +73,7 @@ def write_hit_index(out: Path, parts: list[tuple[int, Path]]) -> None:
     for chunk_id, path in parts:
         table = pq.read_table(path, columns=["kind_code", "target_key", "member_count"])
         tables.append(table.append_column("chunk_id", pa.array(np.full(table.num_rows, chunk_id, dtype=np.uint32))))
-    schema = pa.schema([("kind_code", pa.uint8()), ("target_key", pa.string()), ("chunk_id", pa.uint32()),
+    schema = pa.schema([("kind_code", pa.uint8()), ("target_key", pa.large_string()), ("chunk_id", pa.uint32()),
                         ("row_start", pa.uint64()), ("row_count", pa.uint64())])
     if not tables:
         manifest.write_arrow_atomic(schema.empty_table(), out / HIT_INDEX)
@@ -96,7 +96,7 @@ def write_hit_index(out: Path, parts: list[tuple[int, Path]]) -> None:
         ("kind_code", "ascending"), ("target_key", "ascending"), ("chunk_id", "ascending")]))
     manifest.write_arrow_atomic(pa.table({
         "kind_code": merged["kind_code"],
-        "target_key": merged["target_key"].cast(pa.string()),
+        "target_key": merged["target_key"].cast(pa.large_string()),
         "chunk_id": merged["chunk_id"],
         "row_start": merged["row_start"],
         "row_count": merged["member_count_min"],
@@ -139,7 +139,7 @@ class HitIndex:
 
 
 def finish_run(out: Path, qs: QuerySet, run_id: str, hit_parts: list[Path], edit_parts: list[Path],
-               sum_members: bool, extra: dict, extra_files: tuple = ()) -> dict:
+               sum_members: bool, extra: dict, extra_files: tuple = (), input_plan: dict | None = None) -> dict:
     """Merge per-task parts into the final tables and publish the run.
 
     ``sum_members`` is True for scans, where the same (group, scaffold) shows
@@ -185,11 +185,11 @@ def finish_run(out: Path, qs: QuerySet, run_id: str, hit_parts: list[Path], edit
         "run_id": pa.array([run_id] * n, pa.string()),
         "group_id": pa.array([qs.group_ids[g] for g in group_index], pa.string()),
         "kind": pa.array([chem.KINDS[c] for c in kind_code], pa.string()),
-        "target_key": hits["target_key"].cast(pa.string()),
+        "target_key": hits["target_key"].cast(pa.large_string()),
         "score_num": hits["score_num"],
         "score_den": hits["score_den"],
         "score": pa.array(num.astype(np.float64) / np.maximum(den, 1), pa.float64()),
-        "best_reference_key": pa.array([qs.keys[r] for r in best_ref], pa.string()),
+        "best_reference_key": pa.array([qs.keys[r] for r in best_ref], pa.large_string()),
         "reasons": hits["reasons"],
         "reason_names": pa.array([reason_text[int(b)] for b in reasons], pa.string()),
         "member_count": hits["member_count"],
@@ -208,9 +208,9 @@ def finish_run(out: Path, qs: QuerySet, run_id: str, hit_parts: list[Path], edit
         "run_id": pa.array([run_id] * len(rows), pa.string()),
         "group_id": pa.array([qs.group_ids[r[0]] for r in rows], pa.string()),
         "kind": pa.array([chem.KINDS[r[1]] for r in rows], pa.string()),
-        "target_key": pa.array([r[2].decode("utf-8") for r in rows], pa.string()),
+        "target_key": pa.array([r[2].decode("utf-8") for r in rows], pa.large_string()),
         "rule": pa.array([r[3] for r in rows], pa.string()),
-        "source_key": pa.array([qs.keys[r[4]] for r in rows], pa.string()),
+        "source_key": pa.array([qs.keys[r[4]] for r in rows], pa.large_string()),
     }), out / EDIT_EVIDENCE)
 
     n_groups = len(qs.group_ids)
@@ -234,12 +234,15 @@ def finish_run(out: Path, qs: QuerySet, run_id: str, hit_parts: list[Path], edit
         "edit_only_hits": int((reasons == 4).sum()),
         "edit_evidence_rows": len(rows),
     }
+    files = {name: manifest.sha256_file(out / name)
+             for name in (GROUP_HITS, EDIT_EVIDENCE, GROUP_COUNTS, *extra_files)}
+    if input_plan is not None:
+        io_tables.check_snapshot(input_plan)  # a scan's input may have changed during the merge
     manifest.publish(out, {
         "artifact": "run",
         "run_id": run_id,
         **extra,
         "counts": counts,
-        "files": {name: manifest.sha256_file(out / name)
-                  for name in (GROUP_HITS, EDIT_EVIDENCE, GROUP_COUNTS, *extra_files)},
+        "files": files,
     })
     return counts

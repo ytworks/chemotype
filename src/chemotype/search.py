@@ -11,7 +11,6 @@ maximum is still reported.
 
 from __future__ import annotations
 
-import shutil
 import time
 from pathlib import Path
 
@@ -209,7 +208,7 @@ def _kernel_shard(sh, ctx: SearchContext, engine: str, stats: dict):
     table = pa.table([
         pa.array(np.concatenate((group, np.array([k[0] for k in extra_rows], dtype=np.int64))), pa.uint32()),
         pa.array((all_lids >= n_acyclic).astype(np.uint8)),
-        taken.column("key").combine_chunks().cast(pa.binary()),
+        taken.column("key").combine_chunks().cast(pa.large_binary()),
         column(num, 0, pa.uint32()), column(den, 1, pa.uint32()), column(ref, 2, pa.uint32()),
         pa.array(np.concatenate((reasons, np.full(len(extra), ONE_EDIT, dtype=np.uint8)))),
         taken.column("member_count").combine_chunks(),
@@ -373,7 +372,6 @@ def run_search(queries_path, index_path, run_cfg: config.RunConfig, out, engine:
                      "external_scaffolds": index.manifest["counts"]["unique_scaffolds"],
                      "external_rows": index.manifest["counts"]["valid_rows"], **work},
     })
-    shutil.rmtree(out / "_parts", ignore_errors=True)
     log("published", out=str(out))
     timings = {"score_s": round(score_s, 3), "write_s": round(time.monotonic() - started - score_s, 3)}
     fresh = not stage["reused"]

@@ -1,26 +1,27 @@
 """`scaf build`: external catalog -> immutable scaffold index snapshot.
 
 Stage "chunk" (one task per input chunk, parallel): parse and normalize every
-row, write its catalog rows, its rejected rows, and a spill file that holds
-(kind, key, row_id) of the valid rows partitioned into 256 shards.
+row, write its catalog rows, and spill its rejected rows and its
+(kind, key, row_id) candidates partitioned into 256 shards.
 
 Stage "shard" (one task per shard, parallel): gather that shard's rows from
 every spill file, sort by (kind, key, row_id), and write the unique scaffold
 dictionary, the member row ids with offsets, and the fingerprints ordered by
 ON-bit count (computed once per unique scaffold).
 
+Rows of keys that fail fingerprinting join the chunk rejects in input order.
 The manifest is published once, after the counts of both stages reconcile.
 """
 
 from __future__ import annotations
 
-import shutil
 import time
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from . import chem, fpbits, io_tables, keys, manifest
 from .config import ChemConfig, FileSpec
@@ -28,7 +29,8 @@ from .errors import ScafError
 from .parallel import FaultCounter, run_tasks
 
 CATALOG_COLUMNS = ["source_id", "vendor_id", "smiles"]
-SPILL_SCHEMA = pa.schema([("kind", pa.uint8()), ("key", pa.binary()), ("row_id", pa.uint64())])
+# A shard can contain more than 2 GiB of key bytes after combining chunk batches.
+SPILL_SCHEMA = pa.schema([("kind", pa.uint8()), ("key", pa.large_binary()), ("row_id", pa.uint64())])
 POP_SLOTS = fpbits.FP_BITS + 2  # ON counts 0..2048, plus the end position
 UINT32_ROWS = 1 << 32           # catalogs with more rows store member row ids as uint64
 
@@ -53,8 +55,8 @@ def rejected_table(rows: list[tuple]) -> pa.Table:
     })
 
 
-def normalize_chunk(chemistry: chem.Chemistry, payload: dict):
-    """Read one chunk and classify every row.
+def normalize_chunk(payload: dict):
+    """Read one chunk and derive keys, leaving fingerprinting to the shard.
 
     Returns ``(columns, valid, rejected, counts)`` where ``valid`` is a list of
     (index in chunk, kind, key) and ``rejected`` rows are ready for
@@ -66,7 +68,7 @@ def normalize_chunk(chemistry: chem.Chemistry, payload: dict):
     counts = {chem.KIND_RING: 0, chem.KIND_ACYCLIC: 0}
     rejects = {reason: 0 for reason in chem.REJECT_REASONS}
     for i, smiles in enumerate(cols["smiles"]):
-        res = chemistry.normalize(smiles)
+        res = chem.scaffold_key(smiles)
         if res.status == chem.OK:
             valid.append((i, res.kind, res.key))
             counts[res.kind] += 1
@@ -78,7 +80,11 @@ def normalize_chunk(chemistry: chem.Chemistry, payload: dict):
                                    "rejected": rejects}
 
 
-def _init_worker(out: str, fingerprint: dict, row_dtype: str, chunk_ids: list[int]) -> None:
+def _init_chunk(out: str) -> None:
+    _G["out"] = Path(out)
+
+
+def _init_shard(out: str, fingerprint: dict, row_dtype: str, chunk_ids: list[int]) -> None:
     _G.update(out=Path(out), chemistry=chem.Chemistry(fingerprint), row_dtype=np.dtype(row_dtype),
               chunk_ids=chunk_ids)
 
@@ -86,7 +92,7 @@ def _init_worker(out: str, fingerprint: dict, row_dtype: str, chunk_ids: list[in
 def _build_chunk(payload: dict) -> dict:
     out: Path = _G["out"]
     cid, n, row0 = payload["chunk_id"], payload["n_rows"], payload["row_start"]
-    cols, valid, rejected, counts = normalize_chunk(_G["chemistry"], payload)
+    cols, valid, rejected, counts = normalize_chunk(payload)
     name = chunk_name(cid)
     outputs = [f"catalog_rows/{name}.parquet", f"spill/{name}.arrow"]
 
@@ -100,7 +106,7 @@ def _build_chunk(payload: dict) -> dict:
         "input_row": pa.array(np.arange(payload["start_row"] + 1, payload["start_row"] + n + 1, dtype=np.uint64)),
     }), out / outputs[0])
     if rejected:
-        outputs.append(f"rejected/{name}.parquet")
+        outputs.append(f"spill/{name}.rejected.parquet")
         manifest.write_parquet_atomic(rejected_table(rejected), out / outputs[-1])
 
     shard_cache: dict[tuple[str, str], int] = {}
@@ -116,9 +122,8 @@ def _build_chunk(payload: dict) -> dict:
     with pa.OSFile(str(tmp), "wb") as sink, pa.ipc.new_file(sink, SPILL_SCHEMA) as writer:
         for rows in by_shard:
             cols3 = list(zip(*rows)) if rows else [[], [], []]
-            writer.write_batch(pa.record_batch([
-                pa.array(cols3[0], pa.uint8()), pa.array(cols3[1], pa.binary()),
-                pa.array(cols3[2], pa.uint64())], schema=SPILL_SCHEMA))
+            writer.write_batch(pa.record_batch(
+                [pa.array(col, field.type) for col, field in zip(cols3, SPILL_SCHEMA)], schema=SPILL_SCHEMA))
     tmp.replace(spill)
     return {"task": f"chunk-{cid:06d}", "outputs": outputs,
             "result": {"chunk_id": cid, "n_rows": n, "input_sha256": payload["sha256"], **counts}}
@@ -138,9 +143,12 @@ def _build_shard(shard: int) -> dict:
             if batch.num_rows:
                 batches.append(batch)
     task = f"shard-{keys.shard_name(shard)}"
+    outputs = []
+    stats = {"shard": shard, "n_keys": 0, "n_rows": 0, "ring_keys": 0, "acyclic_keys": 0,
+             "failed_ring": 0, "failed_acyclic": 0}
+    result = {"task": task, "outputs": outputs, "result": stats}
     if not batches:
-        return {"task": task, "outputs": [], "result": {"shard": shard, "n_keys": 0, "n_rows": 0,
-                                                        "ring_keys": 0, "acyclic_keys": 0}}
+        return result
     table = pa.Table.from_batches(batches).combine_chunks()
     order = pc.sort_indices(table, sort_keys=[("kind", "ascending"), ("key", "ascending"),
                                               ("row_id", "ascending")])
@@ -155,18 +163,38 @@ def _build_shard(shard: int) -> dict:
         starts = np.concatenate(([0], np.flatnonzero(differs) + 1))
     else:
         starts = np.array([0])
-    offsets = np.concatenate((starts, [n])).astype("<u8")
-    n_keys = len(starts)
+    lengths = np.diff(np.append(starts, n))
     key_kind = kind[starts]
-    key_bytes = key.take(pa.array(starts)).to_pylist()
+    key_list = key.take(pa.array(starts)).cast(pa.large_string()).to_pylist()
 
     chemistry: chem.Chemistry = _G["chemistry"]
-    fps = []
-    for kb in key_bytes:
-        fp = chemistry.fingerprint(kb.decode("utf-8"))
+    fps, failed = [], []
+    for i, text in enumerate(key_list):
+        fp = chemistry.fingerprint(text)
         if fp is None:
-            raise ScafError("INTERNAL", f"fingerprint of indexed key {kb!r} could not be recomputed")
-        fps.append(fp)
+            failed.append(i)
+        else:
+            fps.append(fp)
+    if failed:
+        # Every member of a failed key is rejected. Keep row ids sorted so the
+        # parent can recover their original fields one catalog chunk at a time.
+        bad = np.zeros(len(starts), dtype=bool)
+        bad[failed] = True
+        bad_rows = np.repeat(bad, lengths)
+        failed_ids = row_id[bad_rows]
+        failed_ids.sort()
+        outputs.append(f"spill/{task}.rejected.bin")
+        _write_bin(out / outputs[-1], failed_ids.astype("<u8", copy=False))
+        stats["failed_ring"] = int(lengths[bad & (key_kind == chem.KIND_CODE[chem.KIND_RING])].sum())
+        stats["failed_acyclic"] = len(failed_ids) - stats["failed_ring"]
+        if not fps:
+            return result
+        row_id = row_id[~bad_rows]
+        key_list = [text for text, skip in zip(key_list, bad) if not skip]
+        key_kind, lengths = key_kind[~bad], lengths[~bad]
+
+    n_keys = len(fps)
+    offsets = np.concatenate(([0], np.cumsum(lengths))).astype("<u8")
     words = fpbits.words_from_list(fps)
     on_bits = fpbits.popcount_rows(words)
     fp_order = np.lexsort((np.arange(n_keys), on_bits, key_kind))
@@ -181,19 +209,18 @@ def _build_shard(shard: int) -> dict:
 
     sdir = out / "shards" / keys.shard_name(shard)
     sdir.mkdir(parents=True, exist_ok=True)
-    manifest.write_arrow_atomic(dict_table(key_kind, [kb.decode("utf-8") for kb in key_bytes],
-                                           np.diff(offsets), on_bits), sdir / DICT_FILE)
+    manifest.write_arrow_atomic(dict_table(key_kind, key_list, lengths, on_bits), sdir / DICT_FILE)
     _write_bin(sdir / "fp.bin", np.ascontiguousarray(words[fp_order]))
     _write_bin(sdir / "fp_lid.bin", fp_order.astype("<u4"))
     _write_bin(sdir / "popstart.bin", popstart)
     _write_bin(sdir / "members.bin", row_id.astype(_G["row_dtype"]))
     _write_bin(sdir / "offsets.bin", offsets)
     rel = f"shards/{keys.shard_name(shard)}"
-    return {"task": task,
-            "outputs": [f"{rel}/{name}" for name in SHARD_FILES],
-            "result": {"shard": shard, "n_keys": n_keys, "n_rows": n,
-                       "ring_keys": int((key_kind == chem.KIND_CODE[chem.KIND_RING]).sum()),
-                       "acyclic_keys": int((key_kind == chem.KIND_CODE[chem.KIND_ACYCLIC]).sum())}}
+    outputs.extend(f"{rel}/{name}" for name in SHARD_FILES)
+    stats.update(n_keys=n_keys, n_rows=len(row_id),
+                 ring_keys=int((key_kind == chem.KIND_CODE[chem.KIND_RING]).sum()),
+                 acyclic_keys=int((key_kind == chem.KIND_CODE[chem.KIND_ACYCLIC]).sum()))
+    return result
 
 
 DICT_FILE = "dict.arrow"
@@ -207,11 +234,52 @@ def dict_table(kind_codes, key_list: list[str], member_count, on_bits) -> pa.Tab
     n = len(key_list)
     return pa.table({
         "kind": kinds,
-        "key": pa.array(key_list, pa.string()),
+        "key": pa.array(key_list, pa.large_string()),
         "local_id": pa.array(np.arange(n, dtype=np.uint32)),
         "member_count": pa.array(np.asarray(member_count).astype(np.uint64)),
         "on_bits": pa.array(np.asarray(on_bits).astype(np.uint16)),
     })
+
+
+def _failed_ranges(chunks: list[dict], paths: list[Path]) -> dict:
+    """Sparse ranges of failed row ids per chunk. Open just one shard at a time."""
+    ranges = {}
+    if paths:
+        ends = np.array([c["row_start"] + c["n_rows"] for c in chunks], dtype=np.uint64)
+        for path in paths:
+            ids = np.memmap(path, mode="r", dtype="<u8")
+            limits = np.searchsorted(ids, ends)
+            lo = 0
+            for pos in np.flatnonzero(np.diff(limits, prepend=0)):
+                hi = int(limits[pos])
+                ranges.setdefault(chunks[pos]["chunk_id"], []).append((path, lo, hi - lo))
+                lo = hi
+    return ranges
+
+
+def _finish_chunk(out: Path, chunk: dict, outputs: dict, failed: list) -> dict:
+    """Materialize final rejects from immutable task outputs, also on resume."""
+    name = chunk_name(chunk["chunk_id"])
+    catalog = f"catalog_rows/{name}.parquet"
+    early = f"spill/{name}.rejected.parquet"
+    dest = out / "rejected" / f"{name}.parquet"
+    files = {"catalog_rows": outputs[catalog]}
+    if not failed:
+        if early in outputs:
+            manifest.write_bytes_atomic(dest, (out / early).read_bytes())
+            files["rejected"] = outputs[early]
+        return files
+
+    ids = np.concatenate([np.fromfile(path, dtype="<u8", offset=8 * lo, count=n)
+                          for path, lo, n in failed])
+    rows = pq.read_table(out / catalog).drop_columns(["chunk_id"])
+    rejected = rows.take(pa.array(ids - chunk["row_start"])).append_column(
+        "error", pa.repeat(chem.COMPUTE_ERROR, len(ids)))
+    if early in outputs:
+        rejected = pa.concat_tables([pq.read_table(out / early), rejected])
+    manifest.write_parquet_atomic(rejected.sort_by("row_id"), dest)
+    files["rejected"] = manifest.sha256_file(dest)
+    return files
 
 
 def run_staged(out: Path, ledger: manifest.Ledger, stage: str, tasks: list[tuple[str, object]],
@@ -283,22 +351,25 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
             ledger.discard(task)
     done = {cid for task, cid in chunk_tasks if ledger.get(task) is not None}
     stage1 = run_staged(out, ledger, "chunk", chunk_tasks, io_tables.iter_payloads(plan, done),
-                        _build_chunk, workers, _init_worker, initargs, log, faults)
+                        _build_chunk, workers, _init_chunk, (str(out),), log, faults)
     timings["normalize_s"] = lap()
-    spill_bytes = sum(f.stat().st_size for f in (out / "spill").glob("*.arrow"))
 
     todo = [s for task, s in shard_tasks if ledger.get(task) is None]
     stage2 = run_staged(out, ledger, "shard", shard_tasks, todo, _build_shard, workers,
-                        _init_worker, initargs, log, faults)
+                        _init_shard, initargs, log, faults)
 
     timings["index_s"] = lap()
+    spill_bytes = sum(f.stat().st_size for f in (out / "spill").iterdir() if f.is_file())
     chunks = [stage1["results"][task] for task, _ in chunk_tasks]
     shards = [stage2["results"][task] for task, _ in shard_tasks]
     rejected_by_reason = {reason: sum(c["rejected"][reason] for c in chunks) for reason in chem.REJECT_REASONS}
+    failed_ring = sum(s["failed_ring"] for s in shards)
+    failed_acyclic = sum(s["failed_acyclic"] for s in shards)
+    rejected_by_reason[chem.COMPUTE_ERROR] += failed_ring + failed_acyclic
     counts = {
         "input_rows": n_rows,
-        "ring_rows": sum(c["ring"] for c in chunks),
-        "acyclic_rows": sum(c["acyclic"] for c in chunks),
+        "ring_rows": sum(c["ring"] for c in chunks) - failed_ring,
+        "acyclic_rows": sum(c["acyclic"] for c in chunks) - failed_acyclic,
         "rejected_rows": sum(rejected_by_reason.values()),
         "rejected_by_reason": rejected_by_reason,
         "unique_scaffolds": sum(s["n_keys"] for s in shards),
@@ -313,25 +384,27 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
         raise ScafError("INDEX_CORRUPT", "member counts of the shards do not add up to the valid rows",
                         details={**counts, "shard_rows": sum(s["n_rows"] for s in shards)})
 
-    shard_files = {}
+    shard_files, failed_paths = {}, []
     for task, s in shard_tasks:
         record = ledger.get(task)
-        if record and record["outputs"]:
+        outputs = record["outputs"]
+        if f"spill/{task}.rejected.bin" in outputs:
+            failed_paths.append(out / f"spill/{task}.rejected.bin")
+        if record["result"]["n_keys"]:
+            folder = f"shards/{keys.shard_name(s)}"
             shard_files[keys.shard_name(s)] = {
                 "n_keys": record["result"]["n_keys"], "n_rows": record["result"]["n_rows"],
-                "files": {Path(rel).name: digest for rel, digest in record["outputs"].items()}}
+                "files": {name: outputs[f"{folder}/{name}"] for name in SHARD_FILES}}
     chem_json = cfg.to_json()
     # The digest identifies the stored rows: file contents *and* how they were read
     # (column mapping, per-file constants). Two builds of the same bytes with different
     # catalog definitions are different indexes.
     digest = manifest.digest_obj({"chem": cfg.digest, "inputs": io_tables.definition_digest_fields(plan)})
+    failed = _failed_ranges(plan["chunks"], failed_paths)
     chunk_files = {}
-    for task, cid in chunk_tasks:
-        outputs = ledger.get(task)["outputs"]
-        name = chunk_name(cid)
-        chunk_files[cid] = {kind: outputs[f"{kind}/{name}.parquet"] for kind in ("catalog_rows", "rejected")
-                            if f"{kind}/{name}.parquet" in outputs}
-    shutil.rmtree(out / "spill")
+    for (task, cid), chunk in zip(chunk_tasks, plan["chunks"]):
+        chunk_files[cid] = _finish_chunk(out, chunk, ledger.get(task)["outputs"], failed.get(cid, []))
+    io_tables.check_snapshot(plan)
     manifest.publish(out, {
         "artifact": "index",
         "digest": digest,

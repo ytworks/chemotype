@@ -28,6 +28,8 @@ The file checksum and the chunk checksums must describe one and the same version
 of the file. Plain TSV is hashed in a single pass. gzip and Parquet need a second
 read (decompression, decoding), so the file is hashed before and after it; if the
 two differ the file changed during planning and the plan is refused.
+After processing, check_snapshot also checks files with no outstanding chunks
+and changes outside the planned ranges, including appended rows.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ from __future__ import annotations
 import gzip
 import hashlib
 import itertools
+import stat
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -146,7 +150,11 @@ def _plan_tsv_gzip(spec: FileSpec, chunk_rows: int, required: list[str]) -> dict
                 chunks.append({"start_row": n, "n_rows": len(lines),
                                "sha256": hashlib.sha256(b"".join(lines)).hexdigest()})
                 n += len(lines)
-    except (OSError, EOFError) as exc:
+    except (OSError, EOFError, zlib.error, ScafError) as exc:
+        # Prefer CHECKSUM_CHANGED if a replacement broke the second read.
+        _same_version(spec, before)
+        if isinstance(exc, ScafError):
+            raise
         raise ScafError("INPUT_INVALID", f"{spec.name} is not a readable gzip file: {exc}") from exc
     _same_version(spec, before)
     return {"bytes": before[1], "sha256": before[0], "n_rows": n, "columns": columns,
@@ -254,6 +262,11 @@ def _plan_parquet(spec: FileSpec, chunk_rows: int, required: list[str]) -> dict:
             "mode": "parquet", "chunks": chunks}
 
 
+def _stamp(info) -> tuple[int, int, int, int]:
+    """A hint to rehash, never part of snapshot identity or resume state."""
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
 def plan_inputs(specs: list[FileSpec], chunk_rows: int, required: list[str]) -> dict:
     """Fix the snapshot of all inputs. Order of ``specs`` defines row ids.
 
@@ -263,7 +276,11 @@ def plan_inputs(specs: list[FileSpec], chunk_rows: int, required: list[str]) -> 
     files, chunks = [], []
     row_start = 0
     for index, spec in enumerate(specs):
-        if not Path(spec.path).is_file():
+        try:
+            info = Path(spec.path).stat()
+        except FileNotFoundError:
+            info = None
+        if info is None or not stat.S_ISREG(info.st_mode):
             raise ScafError("NOT_FOUND", f"input file {spec.name} does not exist ({spec.path})")
         if spec.format == "parquet":
             plan = _plan_parquet(spec, chunk_rows, required)
@@ -277,7 +294,7 @@ def plan_inputs(specs: list[FileSpec], chunk_rows: int, required: list[str]) -> 
             chunks.append(chunk)
         plan["column_names"] = {logical: spec.columns.get(logical, logical)
                                 for logical in required if logical not in spec.constants}
-        files.append({"path": spec.name, "abs_path": spec.path, "format": spec.format,
+        files.append({"path": spec.name, "abs_path": spec.path, "stamp": _stamp(info), "format": spec.format,
                       "compression": spec.compression, "constants": spec.constants,
                       "row_start": row_start, "first_chunk": first_chunk,
                       "n_chunks": len(chunks) - first_chunk, **plan})
@@ -304,6 +321,25 @@ def _changed(name: str) -> ScafError:
     return ScafError("CHECKSUM_CHANGED", f"{name} changed while it was being processed",
                      hint="Nothing from the changed file was kept. Restore the file and rerun the same "
                           "command to resume, or rerun with --force to start from the new content.")
+
+
+def check_snapshot(plan: dict) -> None:
+    """Recheck every input after the workers finish, including fully reused files.
+
+    The chunk hashes cover the rows read, but cannot detect an append or a
+    replacement after the last read. Avoid another full pass on unchanged files.
+    """
+    for file in plan["files"]:
+        path = Path(file["abs_path"])
+        try:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size != file["bytes"]:
+                raise _changed(file["path"])
+            if _stamp(info) != file["stamp"]:
+                if _raw_sha256(path) != (file["sha256"], file["bytes"]) or _stamp(path.stat()) != _stamp(info):
+                    raise _changed(file["path"])
+        except OSError:
+            raise _changed(file["path"]) from None
 
 
 def iter_payloads(plan: dict, skip: set[int] = frozenset()):
@@ -355,14 +391,19 @@ def iter_payloads(plan: dict, skip: set[int] = frozenset()):
                 if next_piece() is not None:
                     raise _changed(file["path"])
             continue
-        with gzip.open(file["abs_path"], "rb") as f:
-            f.readline()
-            for chunk in chunks:
-                lines = list(itertools.islice(f, chunk["n_rows"]))
-                if len(lines) != chunk["n_rows"]:
+        try:
+            with gzip.open(file["abs_path"], "rb") as f:
+                f.readline()
+                for chunk in chunks:
+                    lines = list(itertools.islice(f, chunk["n_rows"]))
+                    if len(lines) != chunk["n_rows"]:
+                        raise _changed(file["path"])
+                    if chunk["chunk_id"] not in skip:
+                        yield {**base, **chunk, "data": b"".join(lines)}
+                if f.read(1):  # Also force validation of the gzip trailer at EOF.
                     raise _changed(file["path"])
-                if chunk["chunk_id"] not in skip:
-                    yield {**base, **chunk, "data": b"".join(lines)}
+        except (OSError, EOFError, zlib.error):
+            raise _changed(file["path"]) from None
 
 
 def _decode(value: bytes | None) -> str | None:
@@ -420,6 +461,7 @@ def read_all(spec: FileSpec, logical: list[str]) -> tuple[dict, dict[str, list]]
         part = read_payload(payload, logical)
         for name in logical:
             out[name].extend(part[name])
+    check_snapshot(plan)
     return plan, out
 
 
@@ -463,7 +505,8 @@ def resolve_chunk_rows(chunk_rows: int | None, specs: list[FileSpec], workers: i
         try:
             import json
             previous = json.loads(state.read_text(encoding="utf-8"))
-            if previous.get("command") == command and isinstance(previous.get("chunk_rows"), int):
+            if (isinstance(previous, dict) and previous.get("tool") == "scaf" and previous.get("command") == command
+                    and type(previous.get("chunk_rows")) is int and previous["chunk_rows"] > 0):
                 return previous["chunk_rows"]
         except (OSError, ValueError):
             pass

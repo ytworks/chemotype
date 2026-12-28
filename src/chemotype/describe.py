@@ -65,7 +65,7 @@ TABLES = {
         "row": "binary scaffold index of one of 256 shards (XX = first byte of SHA-256 of the "
                "length-prefixed kind and key, in hex)",
         "files": {
-            "dict.arrow": "Arrow IPC file (memory-mappable): kind, key, local_id (uint32), member_count "
+            "dict.arrow": "Arrow IPC file (memory-mappable): kind, key (large_string), local_id (uint32), member_count "
                           "(uint64), on_bits (uint16); sorted by (kind, key); local_id is the row position",
             "fp.bin": "256 bytes per scaffold, sorted by (kind, on_bits, key)",
             "fp_lid.bin": "uint32 little-endian local_id of each fp.bin row",
@@ -81,11 +81,11 @@ TABLES = {
         "order": ["group_id", "kind", "target_key"],
         "columns": {
             "run_id": "string", "group_id": "string", "kind": "string",
-            "target_key": "string, canonical key of the external scaffold",
+            "target_key": "large_string, canonical key of the external scaffold",
             "score_num": "uint32, common ON bits with the best reference (unreduced numerator)",
             "score_den": "uint32, union ON bits (unreduced denominator)",
             "score": "float64, score_num/score_den for display only",
-            "best_reference_key": "string, reference of the group with the maximum score; ties -> smallest key",
+            "best_reference_key": "large_string, reference of the group with the maximum score; ties -> smallest key",
             "reasons": "uint8 bit set, see reasons",
             "reason_names": "string, e.g. IDENTITY+SIMILARITY",
             "member_count": "uint64, external input rows carrying this scaffold",
@@ -94,8 +94,8 @@ TABLES = {
     },
     "run/edit_evidence.parquet": {
         "row": "one edit that produced a hit; unique on (target, group, rule, source_key)",
-        "columns": {"run_id": "string", "group_id": "string", "kind": "string", "target_key": "string",
-                    "rule": "string", "source_key": "string, reference scaffold the edit started from"},
+        "columns": {"run_id": "string", "group_id": "string", "kind": "string", "target_key": "large_string",
+                    "rule": "string", "source_key": "large_string, reference scaffold the edit started from"},
     },
     "run/group_counts.parquet": {
         "row": "one group (all groups, including those without hits)",
@@ -106,7 +106,7 @@ TABLES = {
         "row": "scan runs only: the row range of a scaffold inside one hit_rows chunk file "
                "(lets export read exactly the rows it needs)",
         "order": ["kind_code", "target_key", "chunk_id"],
-        "columns": {"kind_code": "uint8, 0 = ACYCLIC, 1 = RING", "target_key": "string",
+        "columns": {"kind_code": "uint8, 0 = ACYCLIC, 1 = RING", "target_key": "large_string",
                     "chunk_id": "uint32", "row_start": "uint64, first row of the scaffold in that file",
                     "row_count": "uint64"},
     },
@@ -114,15 +114,15 @@ TABLES = {
         "row": "scan runs only: one external row whose scaffold was adopted by at least one group",
         "order": ["kind", "target_key", "row_id"],
         "columns": {"row_id": "uint64", "source_id": "string", "vendor_id": "string",
-                    "original_smiles": "string", "kind": "string", "target_key": "string"},
+                    "original_smiles": "string", "kind": "string", "target_key": "large_string"},
     },
     "export --level compounds": {
         "row": "one (group, external input row)",
         "order": ["group_id", "kind", "target_key", "row_id"],
         "columns": {"group_id": "string", "row_id": "uint64", "source_id": "string", "vendor_id": "string",
-                    "original_smiles": "string", "kind": "string", "target_key": "string",
+                    "original_smiles": "string", "kind": "string", "target_key": "large_string",
                     "reasons": "uint8", "reason_names": "string", "score_num": "uint32",
-                    "score_den": "uint32", "best_reference_key": "string"},
+                    "score_den": "uint32", "best_reference_key": "large_string"},
     },
 }
 
@@ -149,7 +149,9 @@ MEASUREMENTS = {
     "every command": "elapsed_s; peak_rss_mb {main, largest_worker}",
     "build": "timings {plan_s, normalize_s, index_s, publish_s}; rows_per_s; temp_disk_high_water_bytes",
     "search": "timings {score_s, write_s}; pairs_possible; pairs_within_bounds; pairs_per_s; workers; "
-              "gpu_devices; gpu_memory_pool_mb; gpu_blocks_on_cpu",
+              "gpu_devices; gpu_memory_pool_mb; gpu_blocks_on_cpu. CPU/GPU pairs_per_s uses all same-kind "
+              "pairs before pruning divided by score_s (shard processing). pairs_within_bounds counts "
+              "pairs passing the ON-bit bounds. pairs_per_s is null when tasks are reused.",
     "scan": "timings {plan_s, scan_s, write_s}; rows_per_s; rows_per_s_per_worker; cache_hit_rate; pairs_scored",
     "export": "write_s (from fixed counts to the last byte); rows_per_s; bytes_written; bytes_per_s",
 }
@@ -183,11 +185,10 @@ def describe(commands: list[dict]) -> dict:
             "stderr": "progress as JSON Lines (use --quiet to silence); never contains results",
             "exit_status": "0 on success, otherwise the status of the error code",
             "interaction": "none; nothing is overwritten without --force",
-            "force": "--force deletes an output directory only if it identifies itself as scaf's (manifest or "
-                     "state file carrying tool = scaf) and everything in it, at any depth, is what the "
-                     "command that made it writes there: a published artifact exactly what its manifest "
-                     "lists, an unpublished one also scaf's own temporary files. Otherwise OUTPUT_EXISTS "
-                     "(error.details.foreign_entries lists what is in the way).",
+            "force": "--force requires a scaf manifest or state and the creating command's exact layout. "
+                     "After publication, work files are accepted only during interrupted cleanup when "
+                     "the state and task checksums confirm ownership. Foreign entries cause OUTPUT_EXISTS "
+                     "with the paths in error.details.foreign_entries.",
             "export_replacement": "an export is written completely into .scaf-export-staging, then swapped in "
                                   "with a journal (.scaf-export-switch.json); a failure or interruption at any "
                                   "point leaves the previous export, or is rolled back to it by the next "
@@ -197,13 +198,16 @@ def describe(commands: list[dict]) -> dict:
                                     "written for it; a file that changes during planning or mid-run ends in "
                                     "CHECKSUM_CHANGED, and after restoring it the same command resumes from "
                                     "verified chunks only",
-            "format_version": "artifacts, interrupted runs and their task records carry the on-disk format; "
-                              "work of another format is never reused (published: INDEX_CORRUPT, interrupted: "
-                              "OUTPUT_EXISTS; --force starts over)",
+            "format_version": "recreate older queries, indexes and runs from their inputs in new directories "
+                              "or with --force. Other formats fail with INDEX_CORRUPT for published artifacts "
+                              "and OUTPUT_EXISTS for interrupted runs.",
+            "tsv": "UTF-8 with literal double quotes. Fields containing tab, CR or LF require Parquet export.",
             "identity": "index_digest and run_id cover file contents plus the catalog definition (column "
-                        "mapping, per-file constants) and the chemistry settings",
-            "resume": "rerunning an interrupted build/search/scan with identical inputs and settings "
-                      "continues from its finished tasks",
+                        "mapping, per-file constants) and the chemistry settings. The chemistry digest "
+                        "includes the format version, so a format upgrade changes these identifiers.",
+            "resume": "until manifest.json is published, rerun build/search/scan with identical inputs and "
+                      "settings to reuse finished tasks. After publication, use inspect and verify even if "
+                      "cleanup was interrupted.",
             "determinism": "identical inputs and settings give byte-identical tables; search, scan and "
                            "the reference engine give the same groups, reasons and maximum scores",
             "global_options": {"--quiet": "no progress on stderr", "--pretty": "indent the JSON result",

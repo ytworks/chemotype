@@ -8,4 +8,6 @@ __version__ = "0.1.0"
 #   1  first release candidates
 #   2  scan hit rows grouped by scaffold with row ranges in hit_index.arrow; Parquet
 #      chunks verified by content; task records carry the format and their input hash
-FORMAT_VERSION = 2
+#   3  fingerprint rejections merged from chunk and shard spills at publication;
+#      64-bit Arrow offsets for catalog scaffold keys and run key columns
+FORMAT_VERSION = 3

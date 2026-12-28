@@ -33,11 +33,32 @@ WINDOW_ROWS = 2_000_000
 COMPOUND_SCHEMA = pa.schema([
     ("group_id", pa.string()), ("row_id", pa.uint64()), ("source_id", pa.string()),
     ("vendor_id", pa.string()), ("original_smiles", pa.string()), ("kind", pa.string()),
-    ("target_key", pa.string()), ("reasons", pa.uint8()), ("reason_names", pa.string()),
-    ("score_num", pa.uint32()), ("score_den", pa.uint32()), ("best_reference_key", pa.string()),
+    ("target_key", pa.large_string()), ("reasons", pa.uint8()), ("reason_names", pa.string()),
+    ("score_num", pa.uint32()), ("score_den", pa.uint32()), ("best_reference_key", pa.large_string()),
 ])
 _HIT_COLUMNS = ["kind", "target_key", "reasons", "reason_names", "score_num", "score_den",
                 "best_reference_key"]
+
+
+def _write_tsv(table: pa.Table, stream) -> None:
+    """Write literal TSV. Arrow's unquoted CSV writer also rejects literal double quotes."""
+    options = pacsv.WriteOptions(include_header=False, delimiter="\t", quoting_style="none")
+    hint = "Export with --format parquet instead."
+    for batch in table.to_batches(max_chunksize=16384):
+        text = [col for col in batch.columns if pa.types.is_string(col.type) or pa.types.is_large_string(col.type)]
+        if not any(pc.any(pc.match_substring(col, '"')).as_py() for col in text):
+            try:
+                pacsv.write_csv(batch, stream, options)
+            except pa.ArrowInvalid as exc:
+                raise ScafError("INPUT_INVALID", f"a value cannot be written as TSV: {exc}", hint=hint) from exc
+            continue
+        # Decide before writing any of this batch, since retrying a partially
+        # written CSV batch could duplicate rows. Preserve Arrow's null and number formatting.
+        if any(pc.any(pc.match_substring_regex(col, r"[\t\r\n]")).as_py() for col in text):
+            raise ScafError("INPUT_INVALID", "a TSV field contains a tab or newline", hint=hint)
+        columns = [col.cast(pa.large_string()) for col in batch.columns]
+        lines = pc.binary_join_element_wise(*columns, pa.scalar("\t", pa.large_string()), null_handling="replace")
+        stream.write(("\n".join(lines.to_pylist()) + "\n").encode("utf-8"))
 
 
 class _Sink:
@@ -60,12 +81,7 @@ class _Sink:
         if self.fmt == "parquet":
             self._writer.write_table(table)
         else:
-            options = pacsv.WriteOptions(include_header=False, delimiter="\t", quoting_style="none")
-            try:
-                pacsv.write_csv(table, self._file, options)
-            except pa.ArrowInvalid as exc:
-                raise ScafError("INPUT_INVALID", f"a value cannot be written as TSV: {exc}",
-                                hint="Export with --format parquet instead.") from exc
+            _write_tsv(table, self._file)
         self.rows += table.num_rows
 
     def close(self) -> None:
@@ -82,7 +98,8 @@ def _write_single(table: pa.Table, path: Path, fmt: str) -> None:
     sink.close()
 
 
-_EXPORT_FILE = re.compile(r"^(groups|scaffolds|G\d+(\.part-\d{5})?)\.(parquet|tsv)$")
+# Part numbers are padded to at least five digits, starting at zero.
+_EXPORT_FILE = re.compile(r"(groups|scaffolds|G[0-9]+(\.part-(?:[0-9]{5}|[1-9][0-9]{5,}))?)\.(parquet|tsv)")
 
 
 # Replacing an export happens in steps that can each fail (a full disk, a signal, a
@@ -124,7 +141,7 @@ _rename = os.replace                     # the one renaming primitive (tests inj
 
 
 def _own_name(name: str) -> bool:
-    return bool(_EXPORT_FILE.match(name)) or name == EXPORT_MANIFEST
+    return bool(_EXPORT_FILE.fullmatch(name)) or name == EXPORT_MANIFEST
 
 
 def _own_entry(path: Path, allow_tmp: bool) -> bool:
@@ -150,8 +167,8 @@ def _read_journal(out: Path) -> dict:
     ok = isinstance(journal, dict) and journal.get("tool") == manifest.TOOL \
         and journal.get("phase") in ("old", "new", "restore")
     if ok:
-        names = journal.get("old", []) + journal.get("new", [])
-        ok = all(isinstance(n, str) and _own_name(n) for n in names)
+        ok = all(isinstance(names, list) and all(isinstance(n, str) and _own_name(n) for n in names)
+                 for names in (journal.get("old"), journal.get("new")))
     if not ok:
         raise ScafError("OUTPUT_EXISTS", f"{out / JOURNAL} is not a scaf export journal",
                         hint="Remove it yourself, or choose another --out.")
@@ -299,12 +316,12 @@ def _check_out(out, force: bool) -> tuple[Path, list[str]]:
     except (OSError, ValueError):
         record = None
     if not isinstance(record, dict) or record.get("tool") != manifest.TOOL \
-            or record.get("artifact") != "export":
+            or record.get("artifact") != "export" or not isinstance(record.get("files"), list):
         raise ScafError("OUTPUT_EXISTS", f"{out} is not empty and is not a previous scaf export",
                         hint="Choose a new or empty --out directory.")
     # Only files that export wrote: listed in its own record and named like export files.
     listed = {str(entry.get("file")) for entry in record.get("files", []) if isinstance(entry, dict)}
-    mine = {name for name in listed if _EXPORT_FILE.match(name)} | {EXPORT_MANIFEST}
+    mine = {name for name in listed if _EXPORT_FILE.fullmatch(name)} | {EXPORT_MANIFEST}
     foreign = sorted(e.name for e in entries if e.name not in mine or e.is_symlink() or not e.is_file())
     if foreign:
         raise ScafError("OUTPUT_EXISTS",
@@ -431,7 +448,7 @@ def _scan_rows(run: Path, hit_index: runs.HitIndex, hits: dict, window: list, ch
         elif not bulk:
             add_ranges(w, 0, last)
     if bulk:
-        key_array = pa.array(unique_keys, pa.string())
+        key_array = pa.array(unique_keys, pa.large_string())
         flat = np.array([w for key in unique_keys for w in pieces_of_key[key]], dtype=np.int64)
         per_key = np.array([len(pieces_of_key[key]) for key in unique_keys], dtype=np.int64)
         key_start = np.concatenate(([0], np.cumsum(per_key)))[:-1]
@@ -598,7 +615,9 @@ def _export_compounds(run: Path, mf: dict, hits_table: pa.Table, group_ids: list
             name = f"{group_id}.{fmt}"
             _write_single(COMPOUND_SCHEMA.empty_table(), out / name, fmt)
             files.append({"file": name, "group_id": group_id, "rows": 0})
-    files.sort(key=lambda f: f["file"])
+    # Insert empty groups in order and preserve the numeric order of emitted parts.
+    # Filename sorting would put part-100000 between part-10000 and part-10001.
+    files.sort(key=lambda f: f["group_id"])
     return files
 
 

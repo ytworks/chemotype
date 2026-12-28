@@ -22,15 +22,20 @@ when one is usable).
   `error.details.foreign_entries`). `export --force` swaps the new export in through a
   journal: if it fails or is interrupted at any point, the previous export stays (or is
   restored by the next export into the same directory).
-- **Versions do not mix.** Artifacts and interrupted runs record their on-disk format. A
-  directory written by another scaf version is refused (`INDEX_CORRUPT` when published,
-  `OUTPUT_EXISTS` when interrupted); recreate it with `--force`.
+- **Formats do not mix.** Format v3 uses 64-bit Arrow offsets for index and run scaffold
+  keys. Recreate older queries, indexes and runs from the inputs in new directories or
+  with `--force`. A different format returns `INDEX_CORRUPT` when published and
+  `OUTPUT_EXISTS` when interrupted. Use the original version to finish an older run.
+  The format number contributes to the chemistry digest, so query and index digests
+  and `run_id` change across formats even with identical inputs.
 - **Inputs are snapshots.** Do not modify an input file while a command is reading it: the
   command stops with `CHECKSUM_CHANGED` and publishes nothing. Restore the file and rerun the
   same command; it resumes from the chunks that were verified.
-- **Interrupted `build` / `search` / `scan`** (Ctrl-C, `docker stop`, a full disk, a crash):
-  rerun the identical command. It resumes from the finished tasks (`"resumed": true`).
-  A directory is usable only once it has a `manifest.json`; `scaf inspect DIR` tells you.
+- **Interrupted `build` / `search` / `scan`.** Check `scaf inspect DIR`. Before publication,
+  rerun the identical command to reuse finished tasks (`"resumed": true`). Once
+  `manifest.json` exists, the artifact is usable even if cleanup stopped. Check it with
+  `scaf verify DIR --deep`. In that case `--force` accepts leftover work files only when
+  the matching state and task checksums establish ownership.
 - **Deterministic**: same inputs and settings give byte-identical tables. `search` with any
   engine, `scan`, and `search --engine reference` return the same groups, reasons and scores.
 
@@ -42,6 +47,7 @@ when one is usable).
 | external compounds | TSV with header (optionally `.gz`), or Parquet, listed in `catalog.json` | `source_id`, `vendor_id` (may repeat), `smiles` |
 
 TSV means UTF-8, tab separated, one record per line, **no quoting**.
+Double quotes are literal. Export fields containing tabs, CR or LF as Parquet.
 
 ```json
 {"files": [{"path": "vendorA.tsv.gz", "source_id": "vendorA"}, {"path": "vendorB.parquet"}],
@@ -137,6 +143,9 @@ Rows that were not searched are in `rejected/` with `error` one of `EMPTY`, `PAR
 
 Every successful result also carries measurements: `elapsed_s`, `peak_rss_mb`, `timings`,
 and throughput (`rows_per_s`, `pairs_per_s`, `bytes_per_s`) where it applies.
+For CPU/GPU search, `pairs_per_s` divides all same-kind pairs before pruning by
+`timings.score_s`, the time spent on shard tasks. `pairs_within_bounds` counts pairs
+passing the ON-bit count bounds.
 
 ## What the matching means (and does not)
 
