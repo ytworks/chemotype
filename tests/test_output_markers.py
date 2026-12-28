@@ -2,6 +2,8 @@
 
 import json
 
+import numpy as np
+import pyarrow as pa
 import pytest
 
 from chemotype import FORMAT_VERSION, export, manifest
@@ -77,3 +79,32 @@ def test_wide_part_number_in_export_and_journal(tmp_path, number):
 @pytest.mark.parametrize("name", ["G0001.part-1234.tsv", "G0001.part-000001.tsv", "G0001.part-100000.tsv\n"])
 def test_export_lookalikes_are_not_accepted(name):
     assert not export._own_name(name)
+
+
+def test_part_order_across_padding_boundary(tmp_path, monkeypatch):
+    # Exercise the real part counter and manifest order without creating 100,001 files.
+    n = 100001
+    hits = pa.table({"group_id": ["G0001"], "kind": ["ACYCLIC"], "target_key": ["CCC"],
+                     "reasons": [3], "reason_names": ["IDENTITY+SIMILARITY"], "score_num": [5],
+                     "score_den": [5], "best_reference_key": ["CCC"], "member_count": [n]})
+    rows = pa.table({"row_id": np.arange(n, dtype=np.uint64), "source_id": pa.repeat("x", n),
+                     "vendor_id": pa.repeat("v", n), "original_smiles": pa.repeat("CCC", n),
+                     "_hit": np.zeros(n, dtype=np.int64)})
+
+    class Counter:
+        def __init__(self, *args):
+            self.rows = 0
+
+        def write(self, table):
+            self.rows += table.num_rows
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(export.runs, "HitIndex", lambda _: None)
+    monkeypatch.setattr(export, "_scan_rows", lambda *_: rows)
+    monkeypatch.setattr(export, "_Sink", Counter)
+    files = export._export_compounds(tmp_path, {"mode": "scan"}, hits, ["G0001"], {"G0001": n},
+                                     tmp_path, "tsv", None, 1, lambda *a, **k: None)
+    assert len(files) == n
+    assert all(f["file"] == f"G0001.part-{i:05d}.tsv" for i, f in enumerate(files))

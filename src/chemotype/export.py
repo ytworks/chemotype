@@ -615,7 +615,9 @@ def _export_compounds(run: Path, mf: dict, hits_table: pa.Table, group_ids: list
             name = f"{group_id}.{fmt}"
             _write_single(COMPOUND_SCHEMA.empty_table(), out / name, fmt)
             files.append({"file": name, "group_id": group_id, "rows": 0})
-    files.sort(key=lambda f: f["file"])
+    # Insert empty groups in order and preserve the numeric order of emitted parts.
+    # Filename sorting would put part-100000 between part-10000 and part-10001.
+    files.sort(key=lambda f: f["group_id"])
     return files
 
 
