@@ -40,6 +40,26 @@ def test_failed_publication_reuses_every_build_task(tmp_path, capsys, monkeypatc
     assert scaf(capsys, "verify", out, "--deep")["failed"] == 0
 
 
+def test_resume_cleans_pre_commit_temps_only_after_validating_ownership(tmp_path, capsys, monkeypatch, catalog):
+    out = tmp_path / "index"
+    args = ["build", "--catalog", catalog, "--workers", 1, "--chunk-rows", 25, "--out", out]
+    with monkeypatch.context() as patch:
+        patch.setenv("SCAF_FAULT_AFTER_TASKS", "1")
+        scaf(capsys, *args, expect_ok=False)
+    partials = [out / ".manifest.json.tmp-123", out / "spill/.chunk-000001.rejected.parquet.tmp-123",
+                out / "_tasks/.chunk-000001.json.tmp-123"]
+    for path in partials:
+        path.write_bytes(b"interrupted")
+    private = out / "spill/.notes.tmp-123"
+    private.write_bytes(b"keep")
+    assert scaf(capsys, *args, expect_ok=False)["_status"] == 9
+    assert private.read_bytes() == b"keep" and all(p.is_file() for p in partials)
+    private.unlink()
+    assert scaf(capsys, *args)["tasks_reused"] == 1
+    assert not (out / "spill").exists() and not any(p.exists() for p in partials)
+    assert manifest.removable(out) == (True, [])
+
+
 @pytest.mark.parametrize("command", ["build", "scan", "search"])
 def test_force_only_accepts_registered_cleanup_leftovers(tmp_path, capsys, monkeypatch, catalog, command):
     out, q, index = tmp_path / "out", tmp_path / "q", tmp_path / "index"

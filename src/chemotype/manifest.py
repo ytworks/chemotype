@@ -251,7 +251,7 @@ def _registered_work_file(out: Path, command: str, path: Path, version: int) -> 
         return False
 
 
-def removable(out: Path) -> tuple[bool, list[str]]:
+def removable(out: Path, *, unfinished_writes: list[Path] | None = None) -> tuple[bool, list[str]]:
     """May --force delete this directory? Returns (it is scaf's, paths that are not).
 
     The directory must identify itself as scaf's: a manifest naming a scaf artifact,
@@ -287,13 +287,17 @@ def removable(out: Path) -> tuple[bool, list[str]]:
     def plain_file(path: Path) -> bool:
         return path.is_file() and not path.is_symlink()
 
-    def accept(path: Path, rel: str, valid) -> bool:
+    def accept(path: Path, valid) -> bool:
         """valid(name) -> is this final name allowed here."""
         if not plain_file(path):
             return False
-        match = _TMP_NAME.match(path.name)
+        match = _TMP_NAME.fullmatch(path.name)
         if match:
-            return not published and valid(match.group("base"))
+            if published or not valid(match.group("base")):
+                return False
+            if unfinished_writes is not None:
+                unfinished_writes.append(path)
+            return True
         return valid(path.name)
 
     top_files = layout["files"] & listed_files if published else layout["files"].copy()
@@ -323,7 +327,7 @@ def removable(out: Path) -> tuple[bool, list[str]]:
             check_registered = published and name in ("catalog_rows", "rejected", "hit_rows")
             for child in sorted(entry.iterdir(), key=lambda e: e.name):
                 rel = f"{name}/{child.name}"
-                ok = accept(child, rel, lambda base, n=name: regex is not None and bool(regex.fullmatch(base)) and (
+                ok = accept(child, lambda base, n=name: regex is not None and bool(regex.fullmatch(base)) and (
                     not check_registered or f"{n}/{base}" in registered))
                 if not ok:
                     foreign.append(rel)
@@ -338,10 +342,10 @@ def removable(out: Path) -> tuple[bool, list[str]]:
                     continue
                 for child in sorted(shard.iterdir(), key=lambda e: e.name):
                     child_rel = f"{rel}/{child.name}"
-                    if not accept(child, child_rel, lambda base, r=rel: base in SHARD_FILE_NAMES and (
+                    if not accept(child, lambda base, r=rel: base in SHARD_FILE_NAMES and (
                             not published or f"{r}/{base}" in registered)):
                         foreign.append(child_rel)
-        elif not accept(entry, name, lambda base: base in top_files):
+        elif not accept(entry, lambda base: base in top_files):
             foreign.append(name)
     return True, foreign
 
@@ -363,23 +367,29 @@ def prepare_output(out, state: dict, force: bool) -> tuple[Path, bool]:
         if entries:
             published = (out / MANIFEST).exists()
             previous = _read_own(out / STATE) if (out / STATE).exists() else None
-            if not published and previous == state and not force:
-                resumed = True
-            elif force:
-                own, foreign = removable(out)
+            resumed = not published and previous == state and not force
+            if resumed or force:
+                # A hard kill can leave another PID's partial writes. They are
+                # recognizable only while unpublished. Never discard finished tasks.
+                unfinished = [] if resumed else None
+                own, foreign = removable(out, unfinished_writes=unfinished)
                 if not own:
                     raise ScafError(
                         "OUTPUT_EXISTS",
-                        f"{out} is not empty and was not created by scaf; refusing to delete it",
+                        f"{out} is not empty and cannot be identified as a scaf directory",
                         hint="Choose a new or empty --out directory.")
                 if foreign:
                     raise ScafError(
                         "OUTPUT_EXISTS",
                         f"{out} holds {len(foreign)} entr{'y' if len(foreign) == 1 else 'ies'} scaf did "
-                        "not create (or does not list in its manifest); refusing to delete the directory",
+                        "not create (or does not list in its manifest)",
                         hint="Move those files away, or choose another --out.",
                         details={"foreign_entries": foreign[:20], "foreign_count": len(foreign)})
-                shutil.rmtree(out)
+                if resumed:
+                    for path in unfinished:
+                        path.unlink()
+                else:
+                    shutil.rmtree(out)
             elif not published and previous is not None and previous.get("format_version") != FORMAT_VERSION:
                 raise ScafError(
                     "OUTPUT_EXISTS",
