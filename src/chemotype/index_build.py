@@ -331,6 +331,7 @@ def run_build(specs: list[FileSpec], cfg: ChemConfig, out, workers: int = 1, chu
         name = chunk_name(cid)
         chunk_files[cid] = {kind: outputs[f"{kind}/{name}.parquet"] for kind in ("catalog_rows", "rejected")
                             if f"{kind}/{name}.parquet" in outputs}
+    io_tables.check_snapshot(plan)
     shutil.rmtree(out / "spill")
     manifest.publish(out, {
         "artifact": "index",
