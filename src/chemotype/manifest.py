@@ -145,6 +145,19 @@ def read_json(path) -> dict:
         return json.load(f)
 
 
+def read_marker(path: Path) -> dict:
+    """Validate the common envelope before interpreting artifact-specific fields."""
+    try:
+        data = read_json(path)
+    except (OSError, ValueError) as exc:
+        raise ScafError("INDEX_CORRUPT", f"{path} is unreadable: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ScafError("INDEX_CORRUPT", f"{path} must contain a JSON object")
+    if data.get("tool") != TOOL:
+        raise ScafError("INPUT_INVALID", f"{path} was not created by scaf")
+    return data
+
+
 def load_manifest(path, artifact: str | None = None) -> dict:
     """Read the manifest of a published artifact directory."""
     path = Path(path)
@@ -156,17 +169,18 @@ def load_manifest(path, artifact: str | None = None) -> dict:
             "INDEX_CORRUPT", f"{path} has no {MANIFEST}: it was never published",
             hint="The command that creates it did not finish. Rerun that command with the same "
                  "arguments to resume, or with --force to start over.")
-    try:
-        data = read_json(mf)
-    except (OSError, ValueError) as exc:
-        raise ScafError("INDEX_CORRUPT", f"{mf} is unreadable: {exc}") from exc
+    data = read_marker(mf)
+    if data.get("artifact") not in ARTIFACTS:
+        raise ScafError("INPUT_INVALID", f"{mf} does not name a scaf artifact")
     if data.get("format_version") != FORMAT_VERSION:
         raise ScafError("INDEX_CORRUPT",
                         f"{path} was written by another version of scaf (on-disk format "
                         f"{data.get('format_version')!r}, this scaf reads {FORMAT_VERSION})",
                         hint="Recreate it with this version: rerun the command that made it with --force.")
-    if data.get("tool") != TOOL or data.get("artifact") not in ARTIFACTS:
-        raise ScafError("INPUT_INVALID", f"{path} was not created by scaf ({mf} is another tool's file)")
+    if data["artifact"] == "run" and data.get("mode") not in ("search", "scan"):
+        raise ScafError("INDEX_CORRUPT", f"{mf} has no valid run mode")
+    if not isinstance(data.get("chunks", []), list) or not isinstance(data.get("shards", {}), dict):
+        raise ScafError("INDEX_CORRUPT", f"{mf} has invalid chunk or shard metadata")
     if artifact and data.get("artifact") != artifact:
         raise ScafError("INPUT_INVALID",
                         f"{path} is a {data.get('artifact')!r} artifact, expected {artifact!r}")
@@ -176,12 +190,9 @@ def load_manifest(path, artifact: str | None = None) -> dict:
 def _read_own(path: Path):
     """The JSON object in ``path`` if it is a file scaf wrote, else None."""
     try:
-        data = read_json(path)
-    except (OSError, ValueError):
+        return read_marker(path)
+    except ScafError:
         return None
-    if not isinstance(data, dict) or data.get("tool") != TOOL:
-        return None
-    return data
 
 
 def _registered_files(data: dict) -> set[str]:
@@ -198,9 +209,11 @@ def _registered_files(data: dict) -> set[str]:
 def _command_of(manifest_data: dict | None, state_data: dict | None) -> str | None:
     if manifest_data:
         artifact = manifest_data.get("artifact")
-        command = manifest_data.get("mode") if artifact == "run" else COMMAND_OF_ARTIFACT.get(artifact)
-        return command if command in LAYOUTS else None
-    if state_data and state_data.get("command") in LAYOUTS:
+        if artifact == "run":
+            mode = manifest_data.get("mode")
+            return mode if mode in ("search", "scan") else None
+        return COMMAND_OF_ARTIFACT.get(artifact) if artifact in ARTIFACTS else None
+    if state_data and state_data.get("command") in COMMANDS_WITH_STATE:
         return state_data["command"]
     return None
 
@@ -231,8 +244,11 @@ def removable(out: Path) -> tuple[bool, list[str]]:
         return False, []
     layout = LAYOUTS[command]
     published = manifest_data is not None
-    registered = _registered_files(manifest_data) if published else None
-    listed_files = set(manifest_data.get("files", {})) if published else None
+    try:
+        registered = _registered_files(manifest_data) if published else None
+        listed_files = set(manifest_data.get("files", {})) if published else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False, []  # malformed metadata cannot establish ownership
     foreign: list[str] = []
 
     def plain_file(path: Path) -> bool:
@@ -298,12 +314,7 @@ def prepare_output(out, state: dict, force: bool) -> tuple[Path, bool]:
         entries = [p for p in out.iterdir()]
         if entries:
             published = (out / MANIFEST).exists()
-            previous = None
-            if (out / STATE).exists():
-                try:
-                    previous = read_json(out / STATE)
-                except (OSError, ValueError):
-                    previous = None
+            previous = _read_own(out / STATE) if (out / STATE).exists() else None
             if not published and previous == state and not force:
                 resumed = True
             elif force:

@@ -150,8 +150,8 @@ def _read_journal(out: Path) -> dict:
     ok = isinstance(journal, dict) and journal.get("tool") == manifest.TOOL \
         and journal.get("phase") in ("old", "new", "restore")
     if ok:
-        names = journal.get("old", []) + journal.get("new", [])
-        ok = all(isinstance(n, str) and _own_name(n) for n in names)
+        ok = all(isinstance(names, list) and all(isinstance(n, str) and _own_name(n) for n in names)
+                 for names in (journal.get("old"), journal.get("new")))
     if not ok:
         raise ScafError("OUTPUT_EXISTS", f"{out / JOURNAL} is not a scaf export journal",
                         hint="Remove it yourself, or choose another --out.")
@@ -299,7 +299,7 @@ def _check_out(out, force: bool) -> tuple[Path, list[str]]:
     except (OSError, ValueError):
         record = None
     if not isinstance(record, dict) or record.get("tool") != manifest.TOOL \
-            or record.get("artifact") != "export":
+            or record.get("artifact") != "export" or not isinstance(record.get("files"), list):
         raise ScafError("OUTPUT_EXISTS", f"{out} is not empty and is not a previous scaf export",
                         hint="Choose a new or empty --out directory.")
     # Only files that export wrote: listed in its own record and named like export files.
