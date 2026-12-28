@@ -40,6 +40,27 @@ _HIT_COLUMNS = ["kind", "target_key", "reasons", "reason_names", "score_num", "s
                 "best_reference_key"]
 
 
+def _write_tsv(table: pa.Table, stream) -> None:
+    """Write literal TSV. Arrow's unquoted CSV writer also rejects literal double quotes."""
+    options = pacsv.WriteOptions(include_header=False, delimiter="\t", quoting_style="none")
+    hint = "Export with --format parquet instead."
+    for batch in table.to_batches(max_chunksize=16384):
+        text = [col for col in batch.columns if pa.types.is_string(col.type) or pa.types.is_large_string(col.type)]
+        if not any(pc.any(pc.match_substring(col, '"')).as_py() for col in text):
+            try:
+                pacsv.write_csv(batch, stream, options)
+            except pa.ArrowInvalid as exc:
+                raise ScafError("INPUT_INVALID", f"a value cannot be written as TSV: {exc}", hint=hint) from exc
+            continue
+        # Decide before writing any of this batch, since retrying a partially
+        # written CSV batch could duplicate rows. Preserve Arrow's null and number formatting.
+        if any(pc.any(pc.match_substring_regex(col, r"[\t\r\n]")).as_py() for col in text):
+            raise ScafError("INPUT_INVALID", "a TSV field contains a tab or newline", hint=hint)
+        columns = [col.cast(pa.large_string()) for col in batch.columns]
+        lines = pc.binary_join_element_wise(*columns, pa.scalar("\t", pa.large_string()), null_handling="replace")
+        stream.write(("\n".join(lines.to_pylist()) + "\n").encode("utf-8"))
+
+
 class _Sink:
     """Appends tables to one output file (Parquet or TSV), published on close."""
 
@@ -60,12 +81,7 @@ class _Sink:
         if self.fmt == "parquet":
             self._writer.write_table(table)
         else:
-            options = pacsv.WriteOptions(include_header=False, delimiter="\t", quoting_style="none")
-            try:
-                pacsv.write_csv(table, self._file, options)
-            except pa.ArrowInvalid as exc:
-                raise ScafError("INPUT_INVALID", f"a value cannot be written as TSV: {exc}",
-                                hint="Export with --format parquet instead.") from exc
+            _write_tsv(table, self._file)
         self.rows += table.num_rows
 
     def close(self) -> None:
