@@ -3,12 +3,12 @@
     pip install fpsim2
     python benchmarks/compare_fpsim2.py --index idx --queries q --threshold 0.75 --out /tmp/fpsim2
 
-Both search every reference scaffold of the queries directory against every
-RING scaffold of the index with a Tanimoto threshold on binary Morgan
-fingerprints (radius 2, 2048 bits), single-threaded. FPSim2 generates its own
-fingerprints from the scaffold SMILES and searches one query at a time; scaf
-scores all references in one pass. Hit counts are reported for both so that a
-difference in the fingerprints would be visible.
+Both search RING references against RING targets with a Tanimoto threshold
+on binary Morgan fingerprints (radius 2, 2048 bits), single-threaded.
+The timers cover different work. scaf receives precomputed fingerprints and
+ON-bit counts with targets already sorted. FPSim2 takes one SMILES query per
+call, so its time includes parsing and fingerprinting every query. Database
+creation is timed separately. See timing_scope in the JSON output.
 """
 
 import argparse
@@ -53,6 +53,12 @@ def main():
     R = fpbits.words_from_list([r["fingerprint"] for r in refs])
     thr = Threshold.parse(a.threshold)
     result = {"scaffolds": len(keys), "queries": len(refs), "pairs": len(keys) * len(refs), "threshold": a.threshold}
+    result["timing_scope"] = {
+        "scaf": "One kernel call with precomputed fingerprints, sorted targets and ON-bit counts.",
+        "fpsim2": "One similarity call per query including SMILES parsing and fingerprinting. "
+                  "Database creation and engine initialization are excluded.",
+        "million_pairs_per_s": "All possible RING pairs before pruning / elapsed seconds / 1e6.",
+    }
 
     # ---- scaf: one pass, one core
     b = fpbits.popcount_rows(T)

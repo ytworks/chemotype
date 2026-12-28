@@ -151,9 +151,10 @@ Every command prints exactly one JSON object on stdout, for example:
 | Reference compounds (`--seeds`) | TSV with header, or Parquet | `seed_id` (non-empty, unique), `smiles` |
 | External compounds | TSV with header (optionally `.gz`), or Parquet, listed in `catalog.json` | `source_id`, `vendor_id` (may repeat), `smiles` |
 
-TSV means UTF-8, tab-separated, one record per line, no quoting. The external files are
-listed in a `catalog.json`; paths are relative to it, file order defines `row_id`, a
-per-file `source_id` replaces the column, and `columns` maps other column names:
+TSV means UTF-8, tab-separated, one record per line, no quoting. Double quotes are
+literal characters. Use Parquet to export fields containing tabs or line breaks.
+The external files are listed in `catalog.json`. Paths are relative to it, file order
+defines `row_id`, a per-file `source_id` replaces the column, and `columns` maps other column names.
 
 ```json
 {"files": [{"path": "vendorA.tsv.gz", "source_id": "vendorA"}, {"path": "vendorB.parquet"}],
@@ -268,8 +269,14 @@ decides from estimates.
 - **Exit status** is `0` on success and fixed per error code otherwise.
 - **Nothing is interactive.** Existing output is never overwritten without `--force`, and
   `--force` deletes a directory only if scaf made it and it holds nothing else.
-- **Resumable**: rerun an interrupted `build`, `search` or `scan` (Ctrl-C, `docker stop`,
-  full disk, crash) with the same arguments and it continues from the finished tasks.
+- **Resuming a run.** Check `scaf inspect DIR` after an interruption. If unpublished,
+  rerun `build`, `search` or `scan` with the same arguments to reuse completed tasks.
+  The output is usable once `manifest.json` is published, even if cleanup was interrupted.
+  Run `scaf verify DIR --deep` to check the files.
+- **Upgrading to format v3.** Index and run scaffold keys now use 64-bit Arrow offsets.
+  Recreate older queries, indexes and runs from the original inputs in new directories,
+  or use `--force` to replace them. Finish any interrupted v2 work with the old version
+  if you need its results. Existing TSV and Parquet exports remain usable.
 - **Inputs are snapshots**: a file that changes while it is read stops the command with
   `CHECKSUM_CHANGED` before anything is published.
 - **Deterministic**: same inputs and settings give byte-identical tables.
@@ -308,7 +315,8 @@ information is available as data from `scaf describe`.
    is kept for output.
 2. **Key**: the canonical Murcko scaffold (`RING`), or the whole parent molecule when it
    has no ring (`ACYCLIC`). The two kinds are never compared with each other.
-3. **Fingerprint**: binary Morgan, radius 2, 2048 bits, computed once per unique key.
+3. **Fingerprint** each scaffold with binary Morgan (radius 2, 2048 bits). During
+   `build`, scaf computes one fingerprint per unique catalog key after deduplication.
 4. **Cluster** the reference scaffolds with a deterministic Butina variant (threshold
    0.65): the scaffold with the most unassigned neighbours becomes a center, ties go to
    the smallest key.
@@ -336,24 +344,30 @@ bits and reads the external files once. Both produce the same run directory.
 
 ## Performance
 
-Measured on one host with the Docker images built from the current `main`: 2 × Intel Xeon
-Gold 6530 (64 cores / 128 threads, AVX-512) and NVIDIA RTX PRO 6000 Blackwell Server
-Edition GPUs. The molecules are generated (see [`benchmarks/`](benchmarks)); default
-settings (thresholds 0.65 / 0.75, no edit rules). Expect different numbers on other
-hardware.
+These measurements predate the format v3 changes to `build`. The Docker images ran on
+one host with two Intel Xeon Gold 6530 CPUs (64 cores / 128 threads, AVX-512) and
+NVIDIA RTX PRO 6000 Blackwell Server Edition GPUs. The benchmarks used generated
+molecules (see [`benchmarks/`](benchmarks)) and default settings (thresholds 0.65 / 0.75,
+no edit rules). Results can vary with the hardware and software version.
 
-**Searching 60 million scaffolds** — 60,000,000 synthetic scaffolds × 1,068 reference
-scaffolds (62.8 billion pairs, 261,769 group–scaffold hits). 30 runs per engine after one
-warm-up, timing the whole CLI invocation including start-up and writing the results:
+**Searching 60 million scaffolds** — 60,000,000 synthetic scaffolds and 1,068 reference
+scaffolds gave 62.8 billion same-kind pairs and 261,769 group–scaffold hits. After one
+warm-up per engine, p50 and p95 cover 30 complete CLI runs including startup and output.
 
-| Engine | p50 | p95 | Scoring rate |
+| Engine | CLI p50 | CLI p95 | Effective scoring rate |
 |---|---|---|---|
 | `cpu`, 128 workers | 3.13 s | 3.21 s | 29 billion pairs/s |
 | `gpu`, 1 device | 5.41 s | 5.80 s | 15 billion pairs/s |
 | `gpu`, 2 devices | 4.37 s | 4.63 s | 20 billion pairs/s |
 
-All runs wrote byte-identical tables. On this host the CPU engine is the fastest; the
-balance depends on the number of cores and their instruction set, and `--engine auto`
+The effective scoring rate is `pairs_per_s = pairs_possible / score_s`. The numerator
+counts all same-kind pairs before pruning. The denominator measures the shard tasks,
+including worker startup and writing intermediate files. The final merge and publication
+are timed separately. The search JSON also reports `pairs_within_bounds`, the number of
+pairs that pass the ON-bit count bounds.
+
+All runs wrote byte-identical tables. On this host the CPU engine was the fastest.
+The balance depends on the number of cores and their instruction set, and `--engine auto`
 estimates both for each job.
 
 **A 100-million-row catalog, end to end** — 16 TSV files, 100,000,000 rows (4.0 million
@@ -368,21 +382,26 @@ of them rejected; the generator includes invalid rows on purpose), 5,000 seeds �
 | `export --level compounds` | 70 s | 900,000 rows/s | 63.1 million rows, 500 MB of Parquet in 1,732 files |
 | `verify --deep` (index) | 9 s | | all checks pass |
 
-`build` and `scan` are bound by RDKit (about 1,600 rows/s per worker process). `search`
-is fast because it compares unique scaffolds, not rows.
+In these runs, RDKit determined the throughput of `build` and `scan` (about 1,600 rows/s
+per worker process). `search` benefits from comparing only unique scaffolds.
 
-**Single-thread kernel vs. FPSim2** — the 321,977 ring scaffolds of that index ×
-2,348 ring reference scaffolds at threshold 0.75, one thread each; all three find the same
-22,697 hits:
+**Single-thread comparison with FPSim2** — the 321,977 ring scaffolds of that index ×
+2,348 ring reference scaffolds at threshold 0.75. All three runs returned 22,697 hits.
+
+The timers cover different work. Each scaf timer covers one kernel call with precomputed
+fingerprints, sorted targets and ON-bit counts ready. The FPSim2 timer covers one
+`similarity` call per query, including SMILES parsing and Morgan fingerprint generation
+for each query. Database creation and engine initialization happen before that timer.
+Each rate divides all possible ring pairs by the corresponding time.
 
 | Implementation | Time | Pairs/s |
 |---|---|---|
 | scaf native kernel (AVX-512) | 2.6 s | 287 million |
-| FPSim2 0.7.5 (one query at a time; database build not included) | 14.5 s | 52 million |
+| FPSim2 0.7.5 (SMILES queries) | 14.5 s | 52 million |
 | scaf NumPy fallback | 40.6 s | 19 million |
 
 <details>
-<summary>Reproducing these numbers</summary>
+<summary>Running these benchmarks</summary>
 
 Run from the repository root inside the GPU test image (`chemotype:gpu-test`), which
 contains `benchmarks/` and the molecule generator in `tests/`:
