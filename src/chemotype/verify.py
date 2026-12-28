@@ -419,6 +419,8 @@ def run_inspect(path) -> dict:
         export = manifest.read_marker(path / EXPORT_MANIFEST)
         if export.get("artifact") != "export":
             raise ScafError("INPUT_INVALID", f"{path / EXPORT_MANIFEST} does not identify a scaf export")
+        if not isinstance(export.get("files"), list):
+            raise ScafError("INDEX_CORRUPT", f"{path / EXPORT_MANIFEST} has no valid file list")
         return {"path": str(path), "published": True, "artifact": "export",
                 "manifest": export}
     if (path / manifest.STATE).exists():

@@ -186,6 +186,13 @@ def load_manifest(path, artifact: str | None = None) -> dict:
         raise ScafError("INDEX_CORRUPT", f"{mf} has no valid run mode")
     if not isinstance(data.get("chunks", []), list) or not isinstance(data.get("shards", {}), dict):
         raise ScafError("INDEX_CORRUPT", f"{mf} has invalid chunk or shard metadata")
+    if not isinstance(data.get("counts"), dict):
+        raise ScafError("INDEX_CORRUPT", f"{mf} has no valid counts")
+    if data["artifact"] == "index":
+        if "chunks" not in data or "shards" not in data or data.get("row_id_dtype") not in ("uint32", "uint64"):
+            raise ScafError("INDEX_CORRUPT", f"{mf} has incomplete index metadata")
+    elif not isinstance(data.get("files"), dict):
+        raise ScafError("INDEX_CORRUPT", f"{mf} has no valid file list")
     if artifact and data.get("artifact") != artifact:
         raise ScafError("INPUT_INVALID",
                         f"{path} is a {data.get('artifact')!r} artifact, expected {artifact!r}")
@@ -404,7 +411,11 @@ def prepare_output(out, state: dict, force: bool) -> tuple[Path, bool]:
 
 def _input_change(previous: dict, state: dict) -> str | None:
     """Name of an input whose checksum differs while everything else is equal."""
-    old = {i.get("path"): i.get("sha256") for i in previous.get("inputs", [])}
+    inputs = previous.get("inputs", [])
+    if not isinstance(inputs, list) or not all(isinstance(i, dict) and isinstance(i.get("path"), str)
+                                               for i in inputs):
+        return None
+    old = {i["path"]: i.get("sha256") for i in inputs}
     new = {i.get("path"): i.get("sha256") for i in state.get("inputs", [])}
     if old.keys() != new.keys():
         return None

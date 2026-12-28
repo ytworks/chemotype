@@ -7,7 +7,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from chemotype import FORMAT_VERSION, keys
+from chemotype import FORMAT_VERSION, keys, manifest
+from chemotype.errors import ScafError
 from helpers import scaf, write_catalog, write_tsv
 
 
@@ -42,6 +43,19 @@ def test_inspect_old_state_and_valid_export(capsys, tmp_path):
     export = {"tool": "scaf", "artifact": "export", "files": []}
     (tmp_path / "export.json").write_text(json.dumps(export))
     assert scaf(capsys, "inspect", tmp_path)["manifest"] == export
+
+
+def test_incomplete_markers_cannot_be_read_or_resumed(capsys, tmp_path):
+    record = {"tool": "scaf", "format_version": FORMAT_VERSION}
+    state = {"command": "build", "inputs": None}
+    (tmp_path / "_state.json").write_text(json.dumps({**record, **state}))
+    with pytest.raises(ScafError) as error:
+        manifest.prepare_output(tmp_path, {"command": "build", "inputs": []}, False)
+    assert error.value.code == "OUTPUT_EXISTS"
+    (tmp_path / "export.json").write_text(json.dumps({**record, "artifact": "export", "files": None}))
+    assert scaf(capsys, "inspect", tmp_path, expect_ok=False)["_status"] == 7
+    (tmp_path / "manifest.json").write_text(json.dumps({**record, "artifact": "index"}))
+    assert scaf(capsys, "verify", tmp_path, expect_ok=False)["_status"] == 7
 
 
 @pytest.fixture
