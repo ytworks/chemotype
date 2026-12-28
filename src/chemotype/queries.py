@@ -151,6 +151,8 @@ def run_cluster(seeds_path, cfg: ChemConfig, out, force: bool = False, log=None)
         "cluster_threshold": [cfg.cluster_threshold.p, cfg.cluster_threshold.q],
         "scaffolds": [[kind, key, int(g)] for (_, _, key, kind), g in zip(unique, group_of_ref)],
     })
+    files = {name: manifest.sha256_file(out / name) for name in (MEMBERS, SCAFFOLDS, REJECTED, EDITS)}
+    io_tables.check_snapshot(plan)
     manifest.publish(out, {
         "artifact": "queries",
         "digest": digest,
@@ -160,7 +162,7 @@ def run_cluster(seeds_path, cfg: ChemConfig, out, force: bool = False, log=None)
         "group_id_width": width,
         "counts": counts_json,
         "edit_rules_enumerated": list(edits.RULES),
-        "files": {name: manifest.sha256_file(out / name) for name in (MEMBERS, SCAFFOLDS, REJECTED, EDITS)},
+        "files": files,
     })
     return {"out": str(out), "queries_digest": digest, "chem_digest": cfg.digest,
             "cluster_threshold": cfg.cluster_threshold.text, **counts_json}

@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from . import chem, manifest
+from . import chem, io_tables, manifest
 from .errors import ScafError
 from .queries import QuerySet
 from .reference import REASON_NAMES, reason_names
@@ -139,7 +139,7 @@ class HitIndex:
 
 
 def finish_run(out: Path, qs: QuerySet, run_id: str, hit_parts: list[Path], edit_parts: list[Path],
-               sum_members: bool, extra: dict, extra_files: tuple = ()) -> dict:
+               sum_members: bool, extra: dict, extra_files: tuple = (), input_plan: dict | None = None) -> dict:
     """Merge per-task parts into the final tables and publish the run.
 
     ``sum_members`` is True for scans, where the same (group, scaffold) shows
@@ -234,12 +234,15 @@ def finish_run(out: Path, qs: QuerySet, run_id: str, hit_parts: list[Path], edit
         "edit_only_hits": int((reasons == 4).sum()),
         "edit_evidence_rows": len(rows),
     }
+    files = {name: manifest.sha256_file(out / name)
+             for name in (GROUP_HITS, EDIT_EVIDENCE, GROUP_COUNTS, *extra_files)}
+    if input_plan is not None:
+        io_tables.check_snapshot(input_plan)  # a scan's input may have changed during the merge
     manifest.publish(out, {
         "artifact": "run",
         "run_id": run_id,
         **extra,
         "counts": counts,
-        "files": {name: manifest.sha256_file(out / name)
-                  for name in (GROUP_HITS, EDIT_EVIDENCE, GROUP_COUNTS, *extra_files)},
+        "files": files,
     })
     return counts

@@ -4,7 +4,7 @@ import gzip
 
 import pytest
 
-from chemotype import io_tables
+from chemotype import io_tables, manifest
 from chemotype.config import make_file_spec
 from chemotype.errors import ScafError
 from helpers import scaf, write_catalog, write_tsv
@@ -126,3 +126,26 @@ def test_seed_append_stops_cluster(capsys, tmp_path, monkeypatch):
     _after_plan(monkeypatch, lambda: path.write_bytes(path.read_bytes() + b"x\tCCC\n"))
     result = scaf(capsys, "cluster", "--seeds", path, "--out", tmp_path / "q", expect_ok=False)
     assert result["_status"] == 6 and not (tmp_path / "q" / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("command", ["scan", "cluster"])
+def test_append_during_final_table_checksums(capsys, tmp_path, monkeypatch, command):
+    path = tmp_path / "data.tsv"
+    out = tmp_path / "out"
+    if command == "cluster":
+        path.write_bytes(b"seed_id\tsmiles\nS\tCCC\n")
+        args = ["cluster", "--seeds", path, "--out", out]
+    else:
+        path.write_bytes(HEADER + ROW)
+        args = _arguments(capsys, tmp_path, command, path)
+    original = manifest.sha256_file
+
+    def update_input(file):
+        if file.parent == out and file.name in ("hit_index.arrow", "query_edits.parquet"):
+            with path.open("ab") as f:
+                f.write(ROW)
+        return original(file)
+
+    monkeypatch.setattr(manifest, "sha256_file", update_input)
+    assert scaf(capsys, *args, expect_ok=False)["_status"] == 6
+    assert not (out / manifest.MANIFEST).exists()

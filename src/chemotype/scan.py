@@ -362,7 +362,6 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
     compared["external_rows"] = compared["ring_rows"] + compared["acyclic_rows"]
     if compared["external_rows"] + compared["rejected_rows"] != plan["n_rows"]:
         raise ScafError("INTERNAL", "scanned row counts do not add up to the input rows", details=compared)
-    io_tables.check_snapshot(plan)
     counts = runs.finish_run(out, qs, run_id, hit_parts, edit_parts, sum_members=True, extra={
         "mode": "scan",
         "queries": {"path": str(qs.path.resolve()), "digest": qs.digest},
@@ -371,7 +370,7 @@ def run_scan(queries_path, specs: list[FileSpec], run_cfg: RunConfig, out, strat
         "run_config": run_cfg.to_json(),
         "compared": compared,
         "chunks": chunk_files,
-    }, extra_files=(runs.HIT_INDEX,))
+    }, extra_files=(runs.HIT_INDEX,), input_plan=plan)
     log("published", out=str(out))
     # Load figures depend on worker count and cache state; they are reported, not persisted.
     unique = sum(c["unique_keys"] for c in results)
